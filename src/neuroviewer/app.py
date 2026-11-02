@@ -6,9 +6,13 @@ app.py - Neuroviewer main window.
 
 A freeview-like viewer in pure Python: PySide6 for the interface, vedo/VTK
 for rendering, nibabel for reading. Files are found in the left panel (folder
-tree + recursive search), volumes become layers (right panel), and the main
-view can be swapped among 3D / sagittal / coronal / axial by clicking a
-panel title (or Ctrl+1..4).
+tree + recursive search), volumes become layers (right panel, with Display
+and ROIs tabs), and the main view can be swapped among 3D / sagittal /
+coronal / axial by clicking a panel title (or Ctrl+1..4).
+
+Menus: File (open, LUTs, screenshot), View (layout, main view, clean 3D,
+panels), Preferences (appearance, viewer options, slice interpolation, 3D
+surface smoothing / inflate), Tools (registered tools), Help.
 """
 from __future__ import annotations
 
@@ -64,6 +68,8 @@ def _setup_qt_plugins():
 
 _setup_qt_plugins()
 
+import dataclasses  # noqa: E402
+
 import numpy as np  # noqa: E402
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
@@ -72,17 +78,37 @@ matplotlib.use("QtAgg")
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
 
+from . import __version__  # noqa: E402
 from . import config  # noqa: E402
 from . import loaders  # noqa: E402
+from . import luts  # noqa: E402
+from . import prefs as prefs_mod  # noqa: E402
 from . import slicing  # noqa: E402
+from . import surfaces  # noqa: E402
+from . import themes  # noqa: E402
 from . import tools  # noqa: E402
 from . import views  # noqa: E402
+from .roipanel import RoiPanel  # noqa: E402
 
 import vedo  # noqa: E402
 from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray  # noqa: E402
 from vtkmodules.vtkCommonCore import vtkPoints  # noqa: E402
 from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData  # noqa: E402
 from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper  # noqa: E402
+
+HELP_TEXT = """<b>2D views</b><br>
+left click / drag: move the cursor (all views follow)<br>
+shift + left drag, middle drag: pan &nbsp;|&nbsp; right drag, wheel: zoom<br>
+Up / PageUp, Down / PageDown: next / previous slice &nbsp;|&nbsp; r: fit the slice<br><br>
+<b>3D view</b><br>
+left drag: rotate &nbsp;|&nbsp; middle: pan &nbsp;|&nbsp; right / wheel: zoom<br>
+double click on a slice or surface: move the cursor there &nbsp;|&nbsp; r: reset the camera<br><br>
+<b>Shortcuts</b><br>
+Ctrl+1..4: 3D / sagittal / coronal / axial in the main position<br>
+Ctrl+K: clean 3D view (objects only) &nbsp;|&nbsp; Ctrl+R: reset views &nbsp;|&nbsp; Ctrl+G: go to RAS<br><br>
+<b>ROIs tab</b><br>
+drag over rows (or Shift/Ctrl click) and press Space to show/hide them;
+double click a ROI to move the cursor to it."""
 
 
 # =========================================================================
@@ -145,6 +171,45 @@ def search_files(root, pattern, flag, report=None):
     return hits
 
 
+def load_volume_full(path, as_overlay, report=None):
+    """Load a volume; label maps are also indexed (counts + bounding boxes)."""
+    layer = loaders.load_volume_layer(path, as_overlay, report=report)
+    if layer.is_label:
+        slicing.ensure_label_info(layer, report)
+    return layer
+
+
+def index_labels(layer, report=None):
+    slicing.ensure_label_info(layer, report)
+    return layer
+
+
+def build_roi_meshes(layer, labels, params, report=None):
+    """Organic surfaces of `labels` (cached per label and surface settings)."""
+    info = slicing.ensure_label_info(layer, report)
+    arr, origin, spacing = slicing.label_array(layer)
+    factor, infl = params
+    out, t0, t_last = [], time.time(), 0.0
+    n = len(labels)
+    built = 0
+    for i, lab in enumerate(labels):
+        key = (int(lab), round(float(factor), 4), int(infl))
+        poly = layer.mesh_cache.get(key)
+        if poly is None and lab in info:
+            poly = surfaces.label_polydata(arr, origin, spacing, lab, (info[lab][1], info[lab][2]),
+                                           factor, infl)
+            layer.mesh_cache[key] = poly
+            built += 1
+        out.append((int(lab), poly))
+        now = time.time()
+        if report and now - t_last > 0.3:
+            t_last = now
+            report(("status", f"ROI surfaces of {layer.name}: {i + 1}/{n}"))
+    print(f"[rois] {layer.name}: {n} surfaces ({built} new) in {time.time() - t0:.1f} s "
+          f"| smoothing {factor:.2f}, inflate {infl}")
+    return out
+
+
 # =========================================================================
 # streamlines -> VTK actor
 # =========================================================================
@@ -189,6 +254,59 @@ class SceneItem:
     obj: object
     kind: str
     visible: bool = True
+    layer: object = None
+    opacity: float = 1.0
+
+
+# =========================================================================
+# dialogs
+# =========================================================================
+class SurfaceDialog(QtWidgets.QDialog):
+    """Preferences > 3D surfaces: smoothing factor and inflate iterations."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self.setWindowTitle("3D surfaces")
+        form = QtWidgets.QFormLayout(self)
+        intro = QtWidgets.QLabel(
+            "Applies to the ROI 3D surfaces and to the isosurface / label-surface tools.\n"
+            "Smoothing removes the voxel staircase (0 = raw voxel faces).\n"
+            "Inflate rounds folds and corners while keeping the overall size.")
+        intro.setWordWrap(True)
+        form.addRow(intro)
+        row = QtWidgets.QHBoxLayout()
+        self.smooth = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.smooth.setRange(0, 100)
+        self.smooth.setValue(int(round(window.prefs.surf_smoothing * 100)))
+        self.smooth_lbl = QtWidgets.QLabel()
+        self.smooth_lbl.setFixedWidth(40)
+        self.smooth.valueChanged.connect(lambda v: self.smooth_lbl.setText(f"{v / 100:.2f}"))
+        self.smooth_lbl.setText(f"{self.smooth.value() / 100:.2f}")
+        row.addWidget(self.smooth, 1)
+        row.addWidget(self.smooth_lbl)
+        form.addRow("Smoothing", row)
+        self.inflate = QtWidgets.QSpinBox()
+        self.inflate.setRange(0, 2000)
+        self.inflate.setSingleStep(10)
+        self.inflate.setValue(int(window.prefs.surf_inflate))
+        self.inflate.setSuffix(" iterations")
+        form.addRow("Inflate", self.inflate)
+        buttons = QtWidgets.QDialogButtonBox()
+        b_apply = buttons.addButton("Apply", QtWidgets.QDialogButtonBox.ButtonRole.ApplyRole)
+        b_reset = buttons.addButton("Defaults", QtWidgets.QDialogButtonBox.ButtonRole.ResetRole)
+        buttons.addButton(QtWidgets.QDialogButtonBox.StandardButton.Close)
+        b_apply.clicked.connect(self._apply)
+        b_reset.clicked.connect(self._defaults)
+        buttons.rejected.connect(self.close)
+        form.addRow(buttons)
+
+    def _defaults(self):
+        self.smooth.setValue(int(round(config.SURF_SMOOTHING * 100)))
+        self.inflate.setValue(int(config.SURF_INFLATE))
+
+    def _apply(self):
+        self.window.set_surface_params(self.smooth.value() / 100.0, self.inflate.value())
 
 
 # =========================================================================
@@ -201,6 +319,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(config.APP_TITLE)
         self.resize(*config.WINDOW_SIZE)
 
+        self.prefs = prefs_mod.load()
+        self.clean3d = False
         self.layers = []
         self.active = None
         self.grid = None
@@ -220,18 +340,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self._search_count = 0
         self._volume_queue = []
         self._volume_loading = False
+        self._roi_items = {}      # id(layer) -> SceneItem of its ROI surfaces
+        self._roi_gen = {}        # id(layer) -> generation of the pending rebuild
+        self._roi_polys = {}      # id(layer) -> [(label, polydata)]
+        self._surface_dialog = None
 
+        self._restore_luts()
         self._build_views()
-        self._build_toolbar()
         self._build_file_dock()
         self._build_layer_dock()
         self._build_scene_dock()
         self._build_timecourse_dock()
+        self._build_menus()
+        self._build_toolbar()
         self._build_statusbar()
-        self._build_shortcuts()
         self.resizeDocks([self.files_dock, self.layer_dock], [config.FILES_DOCK_WIDTH,
                          config.RIGHT_DOCK_WIDTH], QtCore.Qt.Orientation.Horizontal)
-        self.resizeDocks([self.tc_dock], [config.TIMECOURSE_HEIGHT], QtCore.Qt.Orientation.Vertical)
+        self.tc_dock.hide()
+        self._apply_view_prefs(render=False)
         self.apply_layout()
 
     # =====================================================================
@@ -248,14 +374,125 @@ class MainWindow(QtWidgets.QMainWindow):
             p = views.Slice2DPanel(axis, self, central)
             self.panels[p.key] = p
 
+    def _act(self, menu, text, slot=None, shortcut=None, checkable=False, checked=False,
+             tip=None, group=None):
+        a = QtGui.QAction(text, self)
+        if shortcut:
+            a.setShortcut(QtGui.QKeySequence(shortcut))
+            a.setShortcutContext(QtCore.Qt.ShortcutContext.ApplicationShortcut)
+        if checkable:
+            a.setCheckable(True)
+            a.setChecked(bool(checked))
+        if tip:
+            a.setToolTip(tip)
+            a.setStatusTip(tip)
+        if group is not None:
+            group.addAction(a)
+        if slot is not None:
+            a.triggered.connect(slot)
+        if menu is not None:
+            menu.addAction(a)
+        return a
+
+    def _build_menus(self):
+        mb = self.menuBar()
+        p = self.prefs
+
+        # ---------------------------------------------------------- File
+        m = mb.addMenu("&File")
+        self.act_open = self._act(m, "Open...", self.open_dialog, "Ctrl+O",
+                                  tip="Open volumes, surfaces or streamlines")
+        self._act(m, "Load surface / tracts...", self._load_scene_file)
+        self._act(m, "Load LUT...", self.load_lut_dialog, "Ctrl+L",
+                  tip="Load a colour table (FreeSurfer, Slicer, ITK-SNAP, CSV/TSV)")
+        m.addSeparator()
+        self.act_shot = self._act(m, "Save screenshot...", self.screenshot, "Ctrl+Shift+S",
+                                  tip=f"Save the main view as PNG (x{config.SCREENSHOT_SCALE})")
+        m.addSeparator()
+        self._act(m, "Quit", self.close, "Ctrl+Q")
+
+        # ---------------------------------------------------------- View
+        m = mb.addMenu("&View")
+        sub = m.addMenu("Layout")
+        grp = QtGui.QActionGroup(self)
+        self.layout_actions = {}
+        for mode in ("1+3", "2x2", "1x1"):
+            self.layout_actions[mode] = self._act(sub, mode, lambda c=False, md=mode: self.set_layout(md),
+                                                  checkable=True, checked=mode == self.layout_mode,
+                                                  group=grp)
+        sub = m.addMenu("Main view")
+        for i, (key, label) in enumerate((("3d", "3D"), ("sagittal", "Sagittal"),
+                                          ("coronal", "Coronal"), ("axial", "Axial"))):
+            self._act(sub, label, lambda c=False, k=key: self.promote_view(k), f"Ctrl+{i + 1}")
+        self._act(m, "Reset views", self.reset_views, "Ctrl+R")
+        self._act(m, "Go to RAS...", self._goto_dialog, "Ctrl+G")
+        m.addSeparator()
+        self.act_clean = self._act(m, "Clean 3D view (objects only)", self.set_clean3d, "Ctrl+K",
+                                   checkable=True,
+                                   tip="Hide slices, bounding box and cursor in the 3D view")
+        self.act_clean.setIconText("Clean 3D")
+        m.addSeparator()
+        sub = m.addMenu("Panels")
+        for dock in (self.files_dock, self.layer_dock, self.scene_dock, self.tc_dock):
+            sub.addAction(dock.toggleViewAction())
+
+        # ---------------------------------------------------------- Preferences
+        m = mb.addMenu("&Preferences")
+        sub = m.addMenu("Appearance")
+        grp = QtGui.QActionGroup(self)
+        self.theme_actions = {}
+        for name, label in (("dark", "Dark"), ("light", "Light")):
+            self.theme_actions[name] = self._act(sub, label, lambda c=False, n=name: self.set_theme(n),
+                                                 checkable=True, checked=p.theme == name, group=grp)
+        sub = m.addMenu("Viewer options")
+        self.opt_actions = {}
+        for key, label in (("crosshair_2d", "2D: crosshair"),
+                           ("orientation_2d", "2D: orientation letters"),
+                           ("slice_info_2d", "2D: slice number"),
+                           (None, None),
+                           ("slices_3d", "3D: slices"),
+                           ("box_3d", "3D: bounding box"),
+                           ("cursor_3d", "3D: cursor sphere")):
+            if key is None:
+                sub.addSeparator()
+                continue
+            self.opt_actions[key] = self._act(sub, label, lambda c, k=key: self.set_view_option(k, c),
+                                              checkable=True, checked=getattr(p, key))
+        sub = m.addMenu("Slice interpolation")
+        self.interp_actions = {}
+        for target, title in (("interp_2d", "2D views"), ("interp_3d", "3D slices")):
+            head = QtGui.QAction(title, self)
+            head.setEnabled(False)
+            sub.addAction(head)
+            grp = QtGui.QActionGroup(self)
+            for mode, label in (("nearest", "Nearest (voxels)"), ("linear", "Linear (de-voxelised)"),
+                                ("cubic", "Cubic (smoothest)")):
+                self.interp_actions[(target, mode)] = self._act(
+                    sub, "    " + label, lambda c=False, t=target, md=mode: self.set_interpolation(t, md),
+                    checkable=True, checked=getattr(p, target) == mode, group=grp)
+            sub.addSeparator()
+        self._act(m, "3D surfaces (smoothing / inflate)...", self._surface_dialog_open,
+                  tip="Organic surfaces for ROIs and surface tools")
+        m.addSeparator()
+        self._act(m, "Reset preferences", self.reset_prefs)
+
+        # ---------------------------------------------------------- Tools
+        m = mb.addMenu("&Tools")
+        m.setToolTipsVisible(True)
+        for name, spec in tools.TOOLS.items():
+            self._act(m, name, lambda c=False, n=name: self.run_tool(n), tip=spec.description)
+
+        # ---------------------------------------------------------- Help
+        m = mb.addMenu("&Help")
+        self._act(m, "Mouse and keys", lambda: QtWidgets.QMessageBox.information(
+            self, "Mouse and keys", HELP_TEXT))
+        self._act(m, "About Neuroviewer", self._about)
+
     def _build_toolbar(self):
         tb = self.addToolBar("Main")
+        tb.setObjectName("main_toolbar")
         tb.setMovable(False)
-        tb.setIconSize(QtCore.QSize(16, 16))
-        act = QtGui.QAction("Open...", self)
-        act.setShortcut(QtGui.QKeySequence.StandardKey.Open)
-        act.triggered.connect(self.open_dialog)
-        tb.addAction(act)
+        tb.addAction(self.act_open)
         tb.addSeparator()
         tb.addWidget(QtWidgets.QLabel(" Layout "))
         self.layout_combo = QtWidgets.QComboBox()
@@ -263,25 +500,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self.layout_combo.setCurrentText(self.layout_mode)
         self.layout_combo.currentTextChanged.connect(self.set_layout)
         tb.addWidget(self.layout_combo)
-        tb.addWidget(QtWidgets.QLabel("  Main view "))
+        tb.addWidget(QtWidgets.QLabel("  Main "))
         for i, (key, label) in enumerate((("3d", "3D"), ("sagittal", "Sag"),
                                           ("coronal", "Cor"), ("axial", "Ax"))):
-            a = QtGui.QAction(label, self)
-            a.setToolTip(f"Show {key} in the main position (Ctrl+{i + 1})")
-            a.triggered.connect(lambda checked=False, k=key: self.promote_view(k))
+            a = self._act(None, label, lambda c=False, k=key: self.promote_view(k),
+                          tip=f"Show {key} in the main position (Ctrl+{i + 1})")
             tb.addAction(a)
         tb.addSeparator()
-        a = QtGui.QAction("Reset views", self)
-        a.triggered.connect(self.reset_views)
+        self.act_cursor = self._act(None, "Cursor", self._toggle_cursor, checkable=True,
+                                    checked=self.prefs.crosshair_2d or self.prefs.cursor_3d,
+                                    tip="Crosshair in 2D and cursor sphere in 3D")
+        tb.addAction(self.act_cursor)
+        tb.addAction(self.act_clean)
+        tb.addSeparator()
+        a = self._act(None, "Reset", self.reset_views, tip="Reset all views (Ctrl+R)")
         tb.addAction(a)
-        a = QtGui.QAction("Screenshot", self)
-        a.setToolTip(f"Save the main view as PNG (x{config.SCREENSHOT_SCALE})")
-        a.triggered.connect(self.screenshot)
-        tb.addAction(a)
-        self.chk_cross = QtWidgets.QCheckBox("Cursor")
-        self.chk_cross.setChecked(True)
-        self.chk_cross.toggled.connect(self._toggle_crosshair)
-        tb.addWidget(self.chk_cross)
+        tb.addAction(self.act_shot)
         tb.addSeparator()
         tb.addWidget(QtWidgets.QLabel(" Go to RAS "))
         self.goto_edit = QtWidgets.QLineEdit()
@@ -356,36 +590,55 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_layer_dock(self):
         dock = QtWidgets.QDockWidget("Layers", self)
         dock.setObjectName("layers")
-        w = QtWidgets.QWidget()
-        v = QtWidgets.QVBoxLayout(w)
-        v.setContentsMargins(4, 4, 4, 4)
+        split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
 
+        top = QtWidgets.QWidget()
+        tv = QtWidgets.QVBoxLayout(top)
+        tv.setContentsMargins(4, 4, 4, 0)
         self.layer_list = QtWidgets.QListWidget()
         self.layer_list.setToolTip("Top of the list is drawn on top. Checkbox = visible.")
         self.layer_list.itemChanged.connect(self._layer_item_changed)
         self.layer_list.currentRowChanged.connect(self._layer_selected)
-        v.addWidget(self.layer_list, 2)
-
+        tv.addWidget(self.layer_list, 1)
         row = QtWidgets.QHBoxLayout()
         for text, fn in (("Up", lambda: self._move_layer(+1)), ("Down", lambda: self._move_layer(-1)),
                          ("Remove", self._remove_layer)):
             b = QtWidgets.QPushButton(text)
             b.clicked.connect(fn)
             row.addWidget(b)
-        v.addLayout(row)
+        tv.addLayout(row)
+        split.addWidget(top)
 
-        form = QtWidgets.QFormLayout()
+        self.layer_tabs = QtWidgets.QTabWidget()
+        # ---------------------------------------------- Display tab
+        disp = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(disp)
+        form.setContentsMargins(4, 6, 4, 4)
         self.cmap_combo = QtWidgets.QComboBox()
         self.cmap_combo.addItems(config.COLORMAPS)
+        self.cmap_combo.setToolTip("'lut' shows the layer as a label map")
         self.cmap_combo.currentTextChanged.connect(self._prop_changed)
         form.addRow("Colormap", self.cmap_combo)
+        lrow = QtWidgets.QHBoxLayout()
+        self.lut_combo = QtWidgets.QComboBox()
+        self.lut_combo.setToolTip("Colour table of this label layer")
+        self.lut_combo.currentTextChanged.connect(self._lut_changed)
+        b_lut = QtWidgets.QToolButton(text="Load...")
+        b_lut.setToolTip("Load a LUT file and use it for this layer")
+        b_lut.clicked.connect(self.load_lut_dialog)
+        lrow.addWidget(self.lut_combo, 1)
+        lrow.addWidget(b_lut)
+        self.lut_row = QtWidgets.QWidget()
+        self.lut_row.setLayout(lrow)
+        lrow.setContentsMargins(0, 0, 0, 0)
+        form.addRow("LUT", self.lut_row)
         self.vmin_spin = self._make_spin()
         self.vmax_spin = self._make_spin()
         form.addRow("Min", self.vmin_spin)
         form.addRow("Max", self.vmax_spin)
-        b_auto = QtWidgets.QPushButton("Auto window (percentiles)")
-        b_auto.clicked.connect(self._auto_window)
-        form.addRow("", b_auto)
+        self.b_auto = QtWidgets.QPushButton("Auto window (percentiles)")
+        self.b_auto.clicked.connect(self._auto_window)
+        form.addRow("", self.b_auto)
         orow = QtWidgets.QHBoxLayout()
         self.opacity_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.opacity_slider.setRange(0, 100)
@@ -398,20 +651,33 @@ class MainWindow(QtWidgets.QMainWindow):
         self.clear_chk = QtWidgets.QCheckBox("Transparent below min")
         self.clear_chk.toggled.connect(self._prop_changed)
         form.addRow("", self.clear_chk)
+        self.outline_chk = QtWidgets.QCheckBox("Outline only (label borders)")
+        self.outline_chk.toggled.connect(self._prop_changed)
+        form.addRow("", self.outline_chk)
         self.frame_spin = QtWidgets.QSpinBox()
         self.frame_spin.setKeyboardTracking(False)
         self.frame_spin.valueChanged.connect(self._prop_changed)
         form.addRow("Frame", self.frame_spin)
-        v.addLayout(form)
         self.layer_info = QtWidgets.QLabel("")
         self.layer_info.setWordWrap(True)
         self.layer_info.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
-        v.addWidget(self.layer_info)
-        v.addStretch(1)
+        form.addRow(self.layer_info)
+        self.layer_tabs.addTab(disp, "Display")
+        # ---------------------------------------------- ROIs tab
+        self.roi_panel = RoiPanel()
+        self.roi_panel.volume_of = slicing.label_volume_mm3
+        self.roi_panel.selectionChanged.connect(self._roi_selection_changed)
+        self.roi_panel.surfacesToggled.connect(self._roi_surfaces_toggled)
+        self.roi_panel.gotoLabel.connect(self._goto_label)
+        self.layer_tabs.addTab(self.roi_panel, "ROIs")
+        split.addWidget(self.layer_tabs)
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 4)
 
-        dock.setWidget(w)
+        dock.setWidget(split)
         self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, dock)
         self.layer_dock = dock
+        self._refresh_lut_combo()
         self._set_props_enabled(False)
 
     def _make_spin(self):
@@ -428,34 +694,17 @@ class MainWindow(QtWidgets.QMainWindow):
         w = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(w)
         v.setContentsMargins(4, 4, 4, 4)
-
-        self.chk_slices = QtWidgets.QCheckBox("Show slices in 3D")
-        self.chk_slices.setChecked(True)
-        self.chk_slices.toggled.connect(lambda f: self.panels["3d"].set_slices_visible(f))
-        self.chk_outline = QtWidgets.QCheckBox("Show bounding box")
-        self.chk_outline.setChecked(True)
-        self.chk_outline.toggled.connect(lambda f: self.panels["3d"].set_outline_visible(f))
         self.chk_vr = QtWidgets.QCheckBox("Volume rendering of the active layer")
         self.chk_vr.toggled.connect(lambda f: self._update_vr())
-        for c in (self.chk_slices, self.chk_outline, self.chk_vr):
-            v.addWidget(c)
-
-        box = QtWidgets.QGroupBox("Tools")
-        bv = QtWidgets.QVBoxLayout(box)
-        self.tool_combo = QtWidgets.QComboBox()
-        for name, spec in tools.TOOLS.items():
-            self.tool_combo.addItem(name)
-            self.tool_combo.setItemData(self.tool_combo.count() - 1, spec.description,
-                                        QtCore.Qt.ItemDataRole.ToolTipRole)
-        b_run = QtWidgets.QPushButton("Run tool")
-        b_run.clicked.connect(self.run_tool)
-        bv.addWidget(self.tool_combo)
-        bv.addWidget(b_run)
-        v.addWidget(box)
-
+        v.addWidget(self.chk_vr)
+        hint = QtWidgets.QLabel("Slices, box and cursor: Preferences > Viewer options or "
+                                "Clean 3D (Ctrl+K). Tools: Tools menu.")
+        hint.setWordWrap(True)
+        v.addWidget(hint)
         v.addWidget(QtWidgets.QLabel("Objects (checkbox = visible)"))
         self.scene_list = QtWidgets.QListWidget()
         self.scene_list.itemChanged.connect(self._scene_item_changed)
+        self.scene_list.currentRowChanged.connect(self._scene_row_changed)
         v.addWidget(self.scene_list, 1)
         row = QtWidgets.QHBoxLayout()
         b_load = QtWidgets.QPushButton("Load surface/tracts...")
@@ -481,16 +730,17 @@ class MainWindow(QtWidgets.QMainWindow):
         row3.addWidget(b_rm)
         row3.addWidget(b_clear)
         v.addLayout(row3)
-
         dock.setWidget(w)
         self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, dock)
         self.tabifyDockWidget(self.layer_dock, dock)
         self.layer_dock.raise_()
+        self.scene_dock = dock
 
     def _build_timecourse_dock(self):
         dock = QtWidgets.QDockWidget("Time course", self)
         dock.setObjectName("timecourse")
-        self.tc_fig = Figure(figsize=(8, 1.9), facecolor="#1b1b20")
+        t = themes.get(self.prefs.theme)
+        self.tc_fig = Figure(figsize=(8, 1.9), facecolor=t["plot_bg"])
         self.tc_ax = self.tc_fig.add_subplot(111)
         self.tc_canvas = FigureCanvasQTAgg(self.tc_fig)
         self.tc_canvas.setMinimumHeight(120)
@@ -498,6 +748,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, dock)
         self.tc_dock = dock
         self._draw_timecourse(None, None)
+
+    def _show_timecourse(self):
+        if not self.tc_dock.isVisible():
+            self.tc_dock.show()
+            self.resizeDocks([self.tc_dock], [config.TIMECOURSE_HEIGHT], QtCore.Qt.Orientation.Vertical)
 
     def _build_statusbar(self):
         sb = self.statusBar()
@@ -510,16 +765,183 @@ class MainWindow(QtWidgets.QMainWindow):
         self.busy_bar.setVisible(False)
         sb.addPermanentWidget(self.busy_bar)
 
-    def _build_shortcuts(self):
-        for i, key in enumerate(config.VIEW_ORDER):
-            sc = QtGui.QShortcut(QtGui.QKeySequence(f"Ctrl+{i + 1}"), self)
-            sc.activated.connect(lambda k=key: self.promote_view(k))
+    # =====================================================================
+    # preferences
+    # =====================================================================
+    def _effective_prefs(self):
+        if self.clean3d:
+            return dataclasses.replace(self.prefs, slices_3d=False, box_3d=False, cursor_3d=False)
+        return self.prefs
+
+    def _apply_view_prefs(self, render=True):
+        eff = self._effective_prefs()
+        for p in self.panels.values():
+            p.apply_prefs(eff)
+        if render:
+            self.render_all()
+
+    def _save_prefs(self):
+        try:
+            prefs_mod.save(self.prefs)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[prefs] could not save preferences: {exc}")
+
+    def set_theme(self, name):
+        self.prefs.theme = name
+        themes.apply(QtWidgets.QApplication.instance(), name)
+        for p in self.panels.values():
+            p.apply_theme()
+        self.tc_fig.set_facecolor(themes.get()["plot_bg"])
+        self._update_readouts()
+        self._save_prefs()
+        self.render_all()
+
+    def set_view_option(self, key, flag):
+        if self.clean3d and key in ("slices_3d", "box_3d", "cursor_3d"):
+            self.set_clean3d(False)
+        setattr(self.prefs, key, bool(flag))
+        self._sync_option_actions()
+        self._apply_view_prefs()
+        self._save_prefs()
+
+    def _toggle_cursor(self, flag):
+        self.prefs.crosshair_2d = bool(flag)
+        self.prefs.cursor_3d = bool(flag)
+        self._sync_option_actions()
+        self._apply_view_prefs()
+        self._save_prefs()
+
+    def set_clean3d(self, flag):
+        self.clean3d = bool(flag)
+        self.act_clean.blockSignals(True)
+        self.act_clean.setChecked(self.clean3d)
+        self.act_clean.blockSignals(False)
+        self._apply_view_prefs()
+
+    def set_interpolation(self, target, mode):
+        setattr(self.prefs, target, mode)
+        self._apply_view_prefs()
+        self._save_prefs()
+
+    def set_surface_params(self, factor, inflate):
+        self.prefs.surf_smoothing = float(factor)
+        self.prefs.surf_inflate = int(inflate)
+        self._save_prefs()
+        for layer in self.layers:
+            if layer.show_surfaces:
+                self._schedule_roi_surfaces(layer)
+        self.statusBar().showMessage(f"3D surfaces: smoothing {factor:.2f}, inflate {inflate}", 5000)
+
+    def _sync_option_actions(self):
+        for key, act in self.opt_actions.items():
+            act.blockSignals(True)
+            act.setChecked(bool(getattr(self.prefs, key)))
+            act.blockSignals(False)
+        self.act_cursor.blockSignals(True)
+        self.act_cursor.setChecked(self.prefs.crosshair_2d or self.prefs.cursor_3d)
+        self.act_cursor.blockSignals(False)
+
+    def reset_prefs(self):
+        luts_kept = list(self.prefs.lut_paths)
+        self.prefs = prefs_mod.reset()
+        self.prefs.lut_paths = luts_kept
+        self._save_prefs()
+        for name, act in self.theme_actions.items():
+            act.setChecked(name == self.prefs.theme)
+        for (target, mode), act in self.interp_actions.items():
+            act.setChecked(getattr(self.prefs, target) == mode)
+        self._sync_option_actions()
+        self.set_clean3d(False)
+        self.set_theme(self.prefs.theme)
+        self.set_surface_params(self.prefs.surf_smoothing, self.prefs.surf_inflate)
+
+    def _surface_dialog_open(self):
+        if self._surface_dialog is None:
+            self._surface_dialog = SurfaceDialog(self)
+        self._surface_dialog.show()
+        self._surface_dialog.raise_()
+
+    def _about(self):
+        QtWidgets.QMessageBox.about(
+            self, "About Neuroviewer",
+            f"<b>Neuroviewer {__version__}</b><br>Freeview-like neuroimaging viewer in pure Python "
+            "(PySide6 + vedo/VTK + nibabel).<br><br>"
+            "<a href='https://github.com/rdneuro/neuroviewer'>github.com/rdneuro/neuroviewer</a><br>"
+            "MIT license")
+
+    # =====================================================================
+    # LUTs
+    # =====================================================================
+    def _restore_luts(self):
+        luts.default_lut()
+        kept = []
+        for path in self.prefs.lut_paths:
+            if os.path.isfile(path):
+                try:
+                    luts.load_lut(path)
+                    kept.append(path)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[lut] could not reload {path}: {exc}")
+            else:
+                print(f"[lut] remembered LUT not found, dropped: {path}")
+        self.prefs.lut_paths = kept
+
+    def _refresh_lut_combo(self):
+        current = self.active.lut.name if self.active is not None else ""
+        self.lut_combo.blockSignals(True)
+        self.lut_combo.clear()
+        self.lut_combo.addItems(luts.names())
+        if current:
+            self.lut_combo.setCurrentText(current)
+        self.lut_combo.blockSignals(False)
+
+    def load_lut_dialog(self):
+        start = os.path.dirname(self.active.path) if self.active is not None else self.root_edit.text()
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Load LUT", start,
+            "Colour tables (*.txt *.ctbl *.lut *.tsv *.csv *.label);;All files (*)")
+        if not path:
+            return
+        try:
+            lut = luts.load_lut(path)
+        except Exception:  # noqa: BLE001
+            self._error(traceback.format_exc())
+            return
+        if path not in self.prefs.lut_paths:
+            self.prefs.lut_paths.append(os.path.abspath(path))
+            self._save_prefs()
+        if self.active is not None and self.active.cmap == "lut":
+            self._set_layer_lut(self.active, lut.name)
+        self._refresh_lut_combo()
+        self.statusBar().showMessage(f"LUT {lut.name}: {len(lut)} labels", 5000)
+
+    def _lut_changed(self, name):
+        if self.active is None or not name:
+            return
+        self._set_layer_lut(self.active, name)
+
+    def _set_layer_lut(self, layer, name):
+        layer.lut_name = name
+        if layer is self.active:
+            self.roi_panel.refresh_names()
+            self.roi_panel._update_info()
+            self.layer_info.setText(layer.info_text())
+        self.refresh(force=True)
+        if layer.show_surfaces:
+            self._assemble_roi_actor(layer)
 
     # =====================================================================
     # layout of the four views
     # =====================================================================
     def set_layout(self, mode):
         self.layout_mode = mode
+        if self.layout_combo.currentText() != mode:
+            self.layout_combo.blockSignals(True)
+            self.layout_combo.setCurrentText(mode)
+            self.layout_combo.blockSignals(False)
+        act = self.layout_actions.get(mode)
+        if act is not None and not act.isChecked():
+            act.setChecked(True)
         self.apply_layout()
 
     def promote_view(self, key):
@@ -575,14 +997,6 @@ class MainWindow(QtWidgets.QMainWindow):
     def render_all(self):
         for p in self.panels.values():
             p.render()
-
-    def _toggle_crosshair(self, flag):
-        for k, p in self.panels.items():
-            if k == "3d":
-                p.set_cursor_visible(flag)
-            else:
-                p.set_crosshair_visible(flag)
-        self.render_all()
 
     # =====================================================================
     # files
@@ -727,7 +1141,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         path = self._volume_queue.pop(0)
         self._volume_loading = True
-        self._run(loaders.load_volume_layer, path, bool(self.layers),
+        self._run(load_volume_full, path, bool(self.layers),
                   done=self._volume_loaded, failed=self._volume_failed)
 
     def _volume_failed(self, msg):
@@ -737,11 +1151,20 @@ class MainWindow(QtWidgets.QMainWindow):
     def _volume_loaded(self, layer):
         self._volume_loading = False
         try:
+            if layer.sidecar_lut:
+                try:
+                    layer.lut_name = luts.load_lut(layer.sidecar_lut).name
+                    print(f"[lut] {layer.name}: using sidecar LUT {layer.sidecar_lut}")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[lut] sidecar {layer.sidecar_lut} not usable: {exc}")
             self.layers.append(layer)
             if self.grid is None:
                 self._set_grid_from(layer)
             self.active = layer
+            self._refresh_lut_combo()
             self._refresh_layer_list()
+            if layer.n_frames > 1:
+                self._show_timecourse()
             self.refresh(force=True)
             self.statusBar().showMessage(f"Loaded {layer.path}", 5000)
         finally:
@@ -765,7 +1188,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.panels["3d"].set_scene(self.planes, self.grid)
         for axis in (0, 1, 2):
             self.panels[slicing.AXIS_NAMES[axis]].set_scene(self.planes[axis], self.grid)
-        self._toggle_crosshair(self.chk_cross.isChecked())
+        self._apply_view_prefs(render=False)
 
     def _refresh_layer_list(self):
         self.layer_list.blockSignals(True)
@@ -794,6 +1217,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if layer is None:
             return
         self.active = layer
+        if layer.n_frames > 1:
+            self._show_timecourse()
         self._populate_props()
         self._update_vr()
         self._update_readouts()
@@ -822,6 +1247,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if layer is None:
             return
         self.layers.remove(layer)
+        self._remove_roi_item(layer)
         if self.vr_key is not None and self.vr_key[0] is layer:
             self._remove_vr()
         self.active = self.layers[-1] if self.layers else None
@@ -832,36 +1258,48 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_vr()
 
     def _set_props_enabled(self, flag):
-        for wdg in (self.cmap_combo, self.vmin_spin, self.vmax_spin, self.opacity_slider,
-                    self.clear_chk, self.frame_spin):
+        for wdg in (self.cmap_combo, self.lut_row, self.vmin_spin, self.vmax_spin, self.b_auto,
+                    self.opacity_slider, self.clear_chk, self.outline_chk, self.frame_spin):
             wdg.setEnabled(flag)
 
     def _populate_props(self):
         layer = self.active
-        widgets = (self.cmap_combo, self.vmin_spin, self.vmax_spin, self.opacity_slider,
-                   self.clear_chk, self.frame_spin)
+        widgets = (self.cmap_combo, self.lut_combo, self.vmin_spin, self.vmax_spin,
+                   self.opacity_slider, self.clear_chk, self.outline_chk, self.frame_spin)
         for wdg in widgets:
             wdg.blockSignals(True)
         try:
             if layer is None:
                 self._set_props_enabled(False)
                 self.layer_info.setText("")
+                self.roi_panel.set_layer(None)
                 return
             self._set_props_enabled(True)
+            is_lut = layer.cmap == "lut"
             if self.cmap_combo.findText(layer.cmap) < 0:
                 self.cmap_combo.addItem(layer.cmap)
             self.cmap_combo.setCurrentText(layer.cmap)
+            if self.lut_combo.findText(layer.lut.name) < 0:
+                self.lut_combo.addItem(layer.lut.name)
+            self.lut_combo.setCurrentText(layer.lut.name)
+            self.lut_row.setEnabled(is_lut)
             step = max(abs(layer.vmax - layer.vmin) / 100.0, 10 ** (-config.SPIN_DECIMALS))
             for s, val in ((self.vmin_spin, layer.vmin), (self.vmax_spin, layer.vmax)):
                 s.setSingleStep(step)
                 s.setValue(val)
+                s.setEnabled(not is_lut)
+            self.b_auto.setEnabled(not is_lut)
             self.opacity_slider.setValue(int(round(layer.opacity * 100)))
             self.opacity_label.setText(f"{layer.opacity:.2f}")
             self.clear_chk.setChecked(layer.clear_below)
+            self.clear_chk.setEnabled(not is_lut)
+            self.outline_chk.setChecked(layer.outline)
+            self.outline_chk.setEnabled(is_lut)
             self.frame_spin.setRange(0, layer.n_frames - 1)
             self.frame_spin.setValue(layer.frame)
             self.frame_spin.setEnabled(layer.n_frames > 1)
             self.layer_info.setText(layer.info_text())
+            self.roi_panel.set_layer(layer)
         finally:
             for wdg in widgets:
                 wdg.blockSignals(False)
@@ -870,15 +1308,36 @@ class MainWindow(QtWidgets.QMainWindow):
         layer = self.active
         if layer is None:
             return
+        was_lut = layer.cmap == "lut"
         layer.cmap = self.cmap_combo.currentText()
         layer.vmin = float(self.vmin_spin.value())
         layer.vmax = float(self.vmax_spin.value())
         layer.opacity = self.opacity_slider.value() / 100.0
         self.opacity_label.setText(f"{layer.opacity:.2f}")
         layer.clear_below = self.clear_chk.isChecked()
+        layer.outline = self.outline_chk.isChecked()
+        old_frame = layer.frame
         layer.frame = int(self.frame_spin.value())
+        is_lut = layer.cmap == "lut"
+        if is_lut != was_lut:
+            if is_lut:
+                layer.is_label = True
+                if layer.label_info is None:
+                    self.roi_panel.set_layer(layer)
+                    self._run(index_labels, layer, done=self._labels_indexed)
+            else:
+                self._remove_roi_item(layer)
+                layer.show_surfaces = False
+            self._populate_props()
+        if layer.frame != old_frame and layer.n_frames > 1 and self.tc_dock.isVisible():
+            self._update_readouts()
         self.refresh(force=True)
         self._update_vr()
+
+    def _labels_indexed(self, layer):
+        if layer is self.active:
+            self._populate_props()
+        self.refresh(force=True)
 
     def _auto_window(self):
         layer = self.active
@@ -888,6 +1347,85 @@ class MainWindow(QtWidgets.QMainWindow):
         self._populate_props()
         self.refresh(force=True)
         self._update_vr()
+
+    # =====================================================================
+    # ROIs
+    # =====================================================================
+    def _roi_selection_changed(self):
+        layer = self.active
+        if layer is None:
+            return
+        self.refresh(force=True)
+        if self.chk_vr.isChecked():
+            self._update_vr()
+        if layer.show_surfaces:
+            self._schedule_roi_surfaces(layer)
+
+    def _roi_surfaces_toggled(self, flag):
+        layer = self.active
+        if layer is None:
+            return
+        layer.show_surfaces = bool(flag)
+        if flag:
+            self._schedule_roi_surfaces(layer)
+        else:
+            self._remove_roi_item(layer)
+
+    def _goto_label(self, label):
+        layer = self.active
+        if layer is None:
+            return
+        c = slicing.label_centroid(layer, label)
+        if c is None:
+            return
+        self.set_cursor(c)
+        self.statusBar().showMessage(f"Cursor at the centre of {layer.lut.label_name(label)} ({label})", 5000)
+
+    def _schedule_roi_surfaces(self, layer):
+        if not layer.show_surfaces or layer.cmap != "lut":
+            self._remove_roi_item(layer)
+            return
+        params = (round(float(self.prefs.surf_smoothing), 4), int(self.prefs.surf_inflate))
+        layer.mesh_cache = {k: v for k, v in layer.mesh_cache.items() if k[1:] == params}
+        labels = layer.visible_labels() if layer.label_info else []
+        if len(labels) > config.ROI_SURFACE_NOTE:
+            print(f"[rois] {layer.name}: building {len(labels)} surfaces; hiding unneeded ROIs "
+                  "makes this faster")
+        gen = self._roi_gen.get(id(layer), 0) + 1
+        self._roi_gen[id(layer)] = gen
+        self._run(build_roi_meshes, layer, labels, params,
+                  done=lambda res, L=layer, g=gen: self._roi_meshes_ready(L, g, res))
+
+    def _roi_meshes_ready(self, layer, gen, res):
+        if self._roi_gen.get(id(layer)) != gen or layer not in self.layers or not layer.show_surfaces:
+            return
+        self._roi_polys[id(layer)] = res
+        self._assemble_roi_actor(layer)
+
+    def _assemble_roi_actor(self, layer):
+        res = self._roi_polys.get(id(layer), [])
+        lut = layer.lut
+        actor = surfaces.colored_actor([(poly, lut.rgb255(lab)) for lab, poly in res])
+        name = f"ROIs | {layer.name} ({len([p for _, p in res if p is not None])})"
+        old = self._roi_items.get(id(layer))
+        if actor is None:
+            self._remove_roi_item(layer)
+            return
+        if old is None:
+            item = self._add_scene_object(name, actor, "rois", layer=layer)
+            self._roi_items[id(layer)] = item
+        else:
+            self._replace_scene_object(old, actor, name)
+
+    def _remove_roi_item(self, layer):
+        item = self._roi_items.pop(id(layer), None)
+        self._roi_polys.pop(id(layer), None)
+        self._roi_gen[id(layer)] = self._roi_gen.get(id(layer), 0) + 1
+        if item is not None and item in self.scene:
+            row = self.scene.index(item)
+            self.panels["3d"].remove_object(item.obj)
+            self.scene.pop(row)
+            self.scene_list.takeItem(row)
 
     # =====================================================================
     # cursor and slices
@@ -914,6 +1452,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if p.size == 3:
             self.set_cursor(p)
+
+    def _goto_dialog(self):
+        self.goto_edit.setFocus()
+        self.goto_edit.selectAll()
 
     def _recompute_planes(self, force=False):
         idx = self.grid.index_of(self.cursor)
@@ -951,7 +1493,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 continue
             txt = f"{layer.name} [{ijk[0]} {ijk[1]} {ijk[2]}] = {val:.5g}"
             if layer.cmap == "lut":
-                txt += f" ({loaders.label_name(val)})"
+                txt += f" ({layer.lut.label_name(val)})"
             parts.append(txt)
         self.status_label.setText("   |   ".join(parts))
         layer = self.active
@@ -961,31 +1503,34 @@ class MainWindow(QtWidgets.QMainWindow):
             self._draw_timecourse(None, None)
 
     def _draw_timecourse(self, layer, ts):
+        if not self.tc_dock.isVisible() and ts is not None:
+            return
+        t = themes.get()
         ax = self.tc_ax
         ax.clear()
-        ax.set_facecolor("#1b1b20")
+        ax.set_facecolor(t["plot_bg"])
         for s in ax.spines.values():
-            s.set_color("#777777")
-        ax.tick_params(colors="#bbbbbb", labelsize=8)
+            s.set_color(t["plot_spine"])
+        ax.tick_params(colors=t["plot_fg"], labelsize=8)
         if layer is None or ts is None:
-            ax.text(0.5, 0.5, "Time course: select a 4D layer", color="#888888",
+            ax.text(0.5, 0.5, "Time course: select a 4D layer", color=t["plot_muted"],
                     ha="center", va="center", transform=ax.transAxes, fontsize=9)
             ax.set_xticks([])
             ax.set_yticks([])
         else:
-            ax.plot(np.arange(len(ts)), ts, color="#ffb347", lw=1.0)
+            ax.plot(np.arange(len(ts)), ts, color=t["plot_line"], lw=1.0)
             ax.axvline(layer.frame, color="#ff5050", lw=1.0)
             ax.set_xlim(0, max(len(ts) - 1, 1))
-            ax.set_xlabel("Frame", color="#bbbbbb", fontsize=8)
-            ax.set_ylabel("Signal", color="#bbbbbb", fontsize=8)
+            ax.set_xlabel("Frame", color=t["plot_fg"], fontsize=8)
+            ax.set_ylabel("Signal", color=t["plot_fg"], fontsize=8)
         self.tc_fig.tight_layout(pad=0.6)
         self.tc_canvas.draw_idle()
 
     # =====================================================================
     # 3D scene
     # =====================================================================
-    def _add_scene_object(self, name, obj, kind):
-        item = SceneItem(name, obj, kind)
+    def _add_scene_object(self, name, obj, kind, layer=None):
+        item = SceneItem(name, obj, kind, layer=layer)
         self.scene.append(item)
         self.panels["3d"].add_object(obj)
         li = QtWidgets.QListWidgetItem(f"[{kind}] {name}")
@@ -994,6 +1539,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scene_list.blockSignals(True)
         self.scene_list.addItem(li)
         self.scene_list.setCurrentItem(li)
+        self.scene_list.blockSignals(False)
+        return item
+
+    def _replace_scene_object(self, item, obj, name):
+        row = self.scene.index(item)
+        self.panels["3d"].remove_object(item.obj)
+        item.obj = obj
+        item.name = name
+        views.set_opacity(obj, item.opacity)
+        views.set_visible(obj, item.visible)
+        self.panels["3d"].add_object(obj)
+        li = self.scene_list.item(row)
+        self.scene_list.blockSignals(True)
+        li.setText(f"[{item.kind}] {name}")
         self.scene_list.blockSignals(False)
 
     def _surface_loaded(self, path, res):
@@ -1017,6 +1576,12 @@ class MainWindow(QtWidgets.QMainWindow):
             views.set_visible(item.obj, item.visible)
             self.panels["3d"].render()
 
+    def _scene_row_changed(self, row):
+        if 0 <= row < len(self.scene):
+            self.scene_opacity.blockSignals(True)
+            self.scene_opacity.setValue(int(round(self.scene[row].opacity * 100)))
+            self.scene_opacity.blockSignals(False)
+
     def _selected_scene_item(self):
         row = self.scene_list.currentRow()
         if 0 <= row < len(self.scene):
@@ -1036,25 +1601,37 @@ class MainWindow(QtWidgets.QMainWindow):
         row, item = self._selected_scene_item()
         if item is None:
             return
-        views.set_opacity(item.obj, value / 100.0)
+        item.opacity = value / 100.0
+        views.set_opacity(item.obj, item.opacity)
         self.panels["3d"].render()
 
     def _remove_scene_item(self):
         row, item = self._selected_scene_item()
         if item is None:
             return
+        if item.kind == "rois" and item.layer is not None:
+            item.layer.show_surfaces = False
+            self._remove_roi_item(item.layer)
+            if item.layer is self.active:
+                self.roi_panel.set_layer(self.active)
+            return
         self.panels["3d"].remove_object(item.obj)
         self.scene.pop(row)
         self.scene_list.takeItem(row)
 
     def _clear_scene(self):
+        for layer in list(self.layers):
+            if layer.show_surfaces:
+                layer.show_surfaces = False
+                self._remove_roi_item(layer)
         for item in self.scene:
             self.panels["3d"].remove_object(item.obj)
         self.scene = []
         self.scene_list.clear()
+        if self.active is not None:
+            self.roi_panel.set_layer(self.active)
 
-    def run_tool(self):
-        name = self.tool_combo.currentText()
+    def run_tool(self, name):
         spec = tools.TOOLS.get(name)
         if spec is None:
             return
@@ -1085,15 +1662,18 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.vr_obj is not None:
                 self._remove_vr()
             return
-        key = (layer, layer.frame)
+        hidden = frozenset(layer.hidden_labels) if layer.cmap == "lut" else frozenset()
+        key = (layer, layer.frame, hidden)
         try:
-            if self.vr_obj is None or self.vr_key is None or self.vr_key[0] is not key[0] \
-                    or self.vr_key[1] != key[1]:
+            if self.vr_obj is None or self.vr_key != key:
                 QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
                 try:
                     self._remove_vr()
                     arr, origin, spacing = slicing.aligned_array(layer)
-                    vol = vedo.Volume(np.asarray(arr, dtype=np.float32), spacing=spacing, origin=origin)
+                    arr = np.asarray(arr, dtype=np.float32)
+                    if hidden:
+                        arr = np.where(np.isin(arr, np.fromiter(hidden, dtype=np.float32)), 0, arr)
+                    vol = vedo.Volume(arr, spacing=spacing, origin=origin)
                     try:
                         vol.mode(0)
                     except Exception:  # noqa: BLE001
@@ -1135,6 +1715,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, event):
         self.stop_search()
+        self._save_prefs()
         for p in self.panels.values():
             p.shutdown()
         super().closeEvent(event)
@@ -1143,25 +1724,6 @@ class MainWindow(QtWidgets.QMainWindow):
 # =========================================================================
 # entry point
 # =========================================================================
-def _dark_palette(app):
-    app.setStyle("Fusion")
-    pal = QtGui.QPalette()
-    c = QtGui.QColor
-    roles = QtGui.QPalette.ColorRole
-    pal.setColor(roles.Window, c(37, 37, 42))
-    pal.setColor(roles.WindowText, c(220, 220, 225))
-    pal.setColor(roles.Base, c(27, 27, 32))
-    pal.setColor(roles.AlternateBase, c(42, 42, 48))
-    pal.setColor(roles.ToolTipBase, c(50, 50, 56))
-    pal.setColor(roles.ToolTipText, c(230, 230, 230))
-    pal.setColor(roles.Text, c(220, 220, 225))
-    pal.setColor(roles.Button, c(45, 45, 52))
-    pal.setColor(roles.ButtonText, c(220, 220, 225))
-    pal.setColor(roles.Highlight, c(200, 140, 40))
-    pal.setColor(roles.HighlightedText, c(20, 20, 20))
-    app.setPalette(pal)
-
-
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources", "neuroviewer.png")
 
 
@@ -1173,8 +1735,7 @@ def run(files=()):
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([sys.argv[0]])
     if os.path.isfile(ICON_PATH):
         app.setWindowIcon(QtGui.QIcon(ICON_PATH))
-    if config.DARK_THEME:
-        _dark_palette(app)
+    themes.apply(app, prefs_mod.load().theme)
     win = MainWindow()
     win.show()
     for path in files:

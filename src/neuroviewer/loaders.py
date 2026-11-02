@@ -10,7 +10,6 @@ Everything returned here lives in world coordinates (scanner RAS, mm):
 """
 from __future__ import annotations
 
-import colorsys
 import os
 import time
 from collections import OrderedDict
@@ -21,6 +20,7 @@ import nibabel as nib
 from nibabel.orientations import apply_orientation, inv_ornt_aff, io_orientation
 
 from . import config
+from . import luts
 
 _FS_SUFFIXES_LOWER = {s.lower() for s in config.FS_SURFACE_SUFFIXES}
 _RAS_ORNT = np.array([[0, 1], [1, 1], [2, 1]], dtype=float)
@@ -84,8 +84,15 @@ class Layer:
     visible: bool = True
     clear_below: bool = False
     frame: int = 0
+    lut_name: str = ""               # empty -> default LUT (FreeSurferColorLUT if found)
+    hidden_labels: set = field(default_factory=set)   # labels switched off in the ROI panel
+    outline: bool = False            # draw label borders only
+    show_surfaces: bool = False      # visible labels rendered as 3D surfaces
+    sidecar_lut: str = ""            # LUT file found next to the volume
+    label_info: dict = None          # {label: (voxels, lo, hi)} on the aligned grid
     inv_affine: np.ndarray = field(init=False, repr=False)
     aligned_cache: dict = field(default_factory=dict, repr=False)
+    mesh_cache: dict = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         self.affine = np.asarray(self.affine, dtype=float)
@@ -113,12 +120,26 @@ class Layer:
         off = m - np.diag(diag)
         return bool(np.abs(off).max() <= 1e-4 * np.abs(diag).max() and np.all(diag > 0))
 
+    @property
+    def lut(self):
+        return luts.get(self.lut_name)
+
+    def present_labels(self):
+        return sorted(self.label_info) if self.label_info else []
+
+    def visible_labels(self):
+        return [lab for lab in self.present_labels() if lab not in self.hidden_labels]
+
     def info_text(self):
         vs = ", ".join(f"{v:.2f}" for v in self.voxel_sizes())
         kind = "label map" if self.is_label else "intensity"
         oblique = "" if self.is_axis_aligned() else " | oblique (resampled for display)"
-        return (f"{self.path}\nshape {tuple(self.data.shape)} | voxel ({vs}) mm | "
-                f"{self.data.dtype} | {kind}{oblique}")
+        txt = (f"{self.path}\nshape {tuple(self.data.shape)} | voxel ({vs}) mm | "
+               f"{self.data.dtype} | {kind}{oblique}")
+        if self.cmap == "lut":
+            n = len(self.label_info) if self.label_info else 0
+            txt += f"\nLUT: {self.lut.name} | {n} labels in the volume"
+        return txt
 
 
 # =========================================================================
@@ -156,6 +177,12 @@ def load_canonical(path):
         affine = affine @ inv_ornt_aff(ornt, data.shape[:3])
         data = apply_orientation(data, ornt)
 
+    # reorientation returns a strided view; a contiguous copy makes every later
+    # slice, sample and label pass several times faster
+    data = np.ascontiguousarray(data)
+    if not data.dtype.isnative:
+        # MGH/MGZ store big-endian values; every numpy op on them pays a byte swap
+        data = data.astype(data.dtype.newbyteorder("="))
     if data.dtype == np.float64:
         data = data.astype(np.float32)
     elif data.dtype == np.bool_:
@@ -169,9 +196,10 @@ def load_canonical(path):
     return data, affine
 
 
-def guess_is_label(path, data):
+def guess_is_label(path, data, has_sidecar=False):
+    """Name hint (or a sidecar LUT) + integer values with few unique values."""
     name = os.path.basename(path).lower()
-    if not any(h in name for h in config.LABEL_NAME_HINTS):
+    if not has_sidecar and not any(h in name for h in config.LABEL_NAME_HINTS):
         return False
     if data.ndim != 3:
         return False
@@ -209,7 +237,10 @@ def load_volume_layer(path, as_overlay=False, report=None):
         report(("status", f"Loading {os.path.basename(path)} ..."))
     data, affine = load_canonical(path)
     layer = Layer(name=display_name(path), path=path, data=data, affine=affine)
-    layer.is_label = guess_is_label(path, data)
+    sidecar = luts.find_sidecar(path)
+    layer.is_label = guess_is_label(path, data, has_sidecar=bool(sidecar))
+    if layer.is_label and sidecar:
+        layer.sidecar_lut = sidecar
     if layer.is_label:
         layer.cmap = "lut"
         layer.vmin = 0.0
@@ -276,78 +307,3 @@ def load_streamlines(path, report=None):
     else:
         idx = np.arange(n)
     return [np.asarray(sl[int(i)], dtype=np.float32) for i in idx]
-
-
-# =========================================================================
-# label look-up table (FreeSurferColorLUT.txt when available)
-# =========================================================================
-_LUT = None
-_TABLE = np.zeros((0, 3), dtype=np.float32)
-_TABLE_CAP = 1 << 20
-
-
-def _lut_paths():
-    paths = []
-    if config.FREESURFER_LUT_PATH:
-        paths.append(config.FREESURFER_LUT_PATH)
-    fs_home = os.environ.get("FREESURFER_HOME", "")
-    if fs_home:
-        paths.append(os.path.join(fs_home, "FreeSurferColorLUT.txt"))
-    return paths
-
-
-def get_lut():
-    """dict label -> (name, (r, g, b) uint8). Empty dict if no LUT is found."""
-    global _LUT
-    if _LUT is not None:
-        return _LUT
-    _LUT = {}
-    for p in _lut_paths():
-        if not os.path.isfile(p):
-            continue
-        with open(p, "r", errors="ignore") as fh:
-            for line in fh:
-                parts = line.split()
-                if len(parts) >= 5 and parts[0].isdigit():
-                    try:
-                        rgb = tuple(int(v) for v in parts[2:5])
-                    except ValueError:
-                        continue
-                    _LUT[int(parts[0])] = (parts[1], rgb)
-        print(f"[lut] {len(_LUT)} labels read from {p}")
-        break
-    if not _LUT:
-        print("[lut] FreeSurferColorLUT.txt not found, using generated label colors")
-    return _LUT
-
-
-def _fallback_color(i):
-    h = (i * 0.618033988749895) % 1.0
-    return colorsys.hsv_to_rgb(h, 0.65, 0.95)
-
-
-def label_color_table(max_label):
-    """float32 (n, 3) table of label colors in [0, 1], covering max_label."""
-    global _TABLE
-    n = int(min(max(int(max_label), 0) + 1, _TABLE_CAP))
-    if _TABLE.shape[0] >= n:
-        return _TABLE
-    n = max(n, 256, _TABLE.shape[0] * 2)
-    n = min(n, _TABLE_CAP)
-    lut = get_lut()
-    table = np.empty((n, 3), dtype=np.float32)
-    for i in range(n):
-        if i in lut:
-            table[i] = np.asarray(lut[i][1], dtype=np.float32) / 255.0
-        else:
-            table[i] = _fallback_color(i)
-    _TABLE = table
-    return _TABLE
-
-
-def label_name(value):
-    lut = get_lut()
-    v = int(round(value))
-    if v in lut:
-        return lut[v][0]
-    return f"label {v}"

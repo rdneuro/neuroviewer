@@ -28,8 +28,9 @@ import vedo
 from PySide6 import QtWidgets
 
 from . import config
-from . import loaders
+from . import luts
 from . import slicing
+from . import surfaces
 
 
 class ToolCancelled(Exception):
@@ -123,14 +124,12 @@ def points_of(obj):
     raise RuntimeError("Object has no vertices.")
 
 
-def _smooth(mesh):
-    if config.SURF_SMOOTH_ITER <= 0:
-        return mesh
-    try:
-        mesh.smooth(niter=config.SURF_SMOOTH_ITER)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[tool] smoothing skipped: {exc}")
-    return mesh
+def _surface_params(ctx):
+    """Smoothing factor and inflate iterations from Preferences > 3D surfaces."""
+    prefs = getattr(ctx.window, "prefs", None)
+    if prefs is None:
+        return config.SURF_SMOOTHING, config.SURF_INFLATE
+    return prefs.surf_smoothing, prefs.surf_inflate
 
 
 def _crop_mask(mask, origin, spacing, pad=2):
@@ -188,7 +187,7 @@ def _import_open3d():
 # built-in tools
 # =========================================================================
 @register_tool("Isosurface (active layer)",
-               "Threshold the active layer and extract a smoothed isosurface.")
+               "Threshold the active layer and extract an organic (smoothed) isosurface.")
 def tool_isosurface(ctx):
     layer = ctx.require_active()
     thr = ctx.ask_float("Isosurface", f"Threshold for {layer.name}:", layer.vmin)
@@ -197,36 +196,41 @@ def tool_isosurface(ctx):
     if not mask.any():
         raise RuntimeError(f"No voxel >= {thr:g} in {layer.name}.")
     sub, sub_origin = _crop_mask(mask, origin, spacing)
-    vol = vedo.Volume(sub.astype(np.uint8), spacing=spacing, origin=sub_origin)
-    mesh = _smooth(vol.isosurface(0.5))
-    mesh.c(config.ISO_COLOR).alpha(config.ISO_ALPHA)
-    ctx.log(f"isosurface of {layer.name} at {thr:g}: {len(points_of(mesh))} vertices")
+    factor, infl = _surface_params(ctx)
+    poly = surfaces.organic(surfaces.isosurface(sub, sub_origin, spacing), factor, infl)
+    mesh = vedo.Mesh(poly).c(config.ISO_COLOR).alpha(config.ISO_ALPHA)
+    ctx.log(f"isosurface of {layer.name} at {thr:g}: {poly.GetNumberOfPoints()} vertices "
+            f"(smoothing {factor:.2f}, inflate {infl})")
     return [(f"iso >= {thr:g} | {layer.name}", mesh, "mesh")]
 
 
-@register_tool("Label surfaces (active layer)",
-               "One smoothed surface per label value of a segmentation (e.g. 17 53).")
+@register_tool("Label surfaces as separate objects (IDs)",
+               "One organic surface per label value (e.g. 17 53), each its own 3D object "
+               "with its own colour and opacity.")
 def tool_label_surfaces(ctx):
     layer = ctx.require_active()
-    text = ctx.ask_text("Label surfaces", "Label values (space separated):",
-                        config.DEFAULT_LABEL_SURFACES)
-    labels = [int(t) for t in text.replace(",", " ").split() if t.strip().lstrip("-").isdigit()]
+    default = config.DEFAULT_LABEL_SURFACES
+    if layer.hidden_labels and layer.label_info:
+        default = luts.format_ids(layer.visible_labels())
+    text = ctx.ask_text("Label surfaces", "Label values (e.g. 17 53 or 1000-1035):", default)
+    labels = sorted(luts.parse_ids(text))
     if not labels:
         raise RuntimeError("No label values given.")
-    arr, origin, spacing = ctx.aligned(layer)
-    arr = np.asarray(arr)
-    table = loaders.label_color_table(max(labels))
+    arr, origin, spacing = slicing.label_array(layer)
+    info = slicing.ensure_label_info(layer)
+    factor, infl = _surface_params(ctx)
+    lut = layer.lut
     out = []
     for lab in labels:
-        mask = arr == lab
-        if not mask.any():
+        if lab not in info:
             ctx.log(f"label {lab} not present in {layer.name}")
             continue
-        sub, sub_origin = _crop_mask(mask, origin, spacing)
-        vol = vedo.Volume(sub.astype(np.uint8), spacing=spacing, origin=sub_origin)
-        mesh = _smooth(vol.isosurface(0.5))
-        mesh.c(tuple(float(c) for c in table[lab]))
-        out.append((f"{loaders.label_name(lab)} ({lab})", mesh, "mesh"))
+        poly = surfaces.label_polydata(arr, origin, spacing, lab, (info[lab][1], info[lab][2]),
+                                       factor, infl)
+        if poly is None:
+            continue
+        mesh = vedo.Mesh(poly).c(tuple(c / 255.0 for c in lut.rgb255(lab)))
+        out.append((f"{lut.label_name(lab)} ({lab})", mesh, "mesh"))
     ctx.log(f"{len(out)} label surfaces from {layer.name}")
     return out
 

@@ -38,6 +38,7 @@ import vedo  # noqa: E402
 
 from . import config  # noqa: E402
 from . import slicing  # noqa: E402
+from . import themes  # noqa: E402
 
 _LETTERS = {0: ("L", "R"), 1: ("P", "A"), 2: ("I", "S")}
 
@@ -200,15 +201,11 @@ class ViewPanel(QtWidgets.QFrame):
         self._style = style
 
     def set_highlight(self, is_main):
-        if is_main:
-            self.header.setStyleSheet(
-                "QPushButton {font-weight: bold; color: #ffd27f; background: #2b2b33;"
-                " border: none; padding: 3px; text-align: left;}")
-        else:
-            self.header.setStyleSheet(
-                "QPushButton {color: #c8c8d0; background: #1e1e24; border: none;"
-                " padding: 3px; text-align: left;}"
-                "QPushButton:hover {color: #ffd27f;}")
+        self._is_main = bool(is_main)
+        self.header.setStyleSheet(themes.header_qss(self._is_main))
+
+    def apply_theme(self):
+        self.set_highlight(getattr(self, "_is_main", False))
 
     def render(self):
         if not self.isVisible():
@@ -248,6 +245,10 @@ class Slice2DPanel(ViewPanel):
         self.sign, self.up = view_geometry(axis)
         self.set_style(SliceStyle())
         self.image_actor = None
+        self.interp = config.SLICE_INTERP_2D
+        self.show_cross = config.SHOW_CROSSHAIR_2D
+        self.show_orient = config.SHOW_ORIENTATION_2D
+        self.show_info = config.SHOW_SLICE_INFO_2D
         self.crosshair = Crosshair2D()
         for act in self.crosshair.actors:
             self.renderer.AddActor(act)
@@ -262,6 +263,22 @@ class Slice2DPanel(ViewPanel):
         for t in list(self.orient.values()) + [self.info]:
             self.renderer.AddViewProp(t)
         self._update_orientation_labels()
+        self._apply_overlays()
+
+    def apply_prefs(self, prefs):
+        self.interp = prefs.interp_2d
+        self.show_cross = prefs.crosshair_2d
+        self.show_orient = prefs.orientation_2d
+        self.show_info = prefs.slice_info_2d
+        if self.image_actor is not None:
+            slicing.set_interpolation(self.image_actor, self.interp)
+        self._apply_overlays()
+
+    def _apply_overlays(self):
+        for t in self.orient.values():
+            t.SetVisibility(bool(self.show_orient))
+        self.info.SetVisibility(bool(self.show_info))
+        self.crosshair.set_visible(bool(self.show_cross) and self.grid is not None)
 
     def _update_orientation_labels(self):
         d = -self.sign * self.normal
@@ -274,9 +291,9 @@ class Slice2DPanel(ViewPanel):
     def set_scene(self, plane_image, grid):
         self.clear_scene()
         self.grid = grid
-        self.image_actor = plane_image.make_actor(config.SLICE_INTERP_2D)
+        self.image_actor = plane_image.make_actor(self.interp)
         self.renderer.AddViewProp(self.image_actor)
-        self.crosshair.set_visible(True)
+        self._apply_overlays()
         self.reset_camera(render=False)
 
     def clear_scene(self):
@@ -331,7 +348,8 @@ class Slice2DPanel(ViewPanel):
         self.info.SetInput(f"{self.title} {int(idx[self.axis]) + 1}/{int(self.grid.dims[self.axis])}")
 
     def set_crosshair_visible(self, flag):
-        self.crosshair.set_visible(flag and self.grid is not None)
+        self.show_cross = bool(flag)
+        self.crosshair.set_visible(self.show_cross and self.grid is not None)
 
 
 class Crosshair2D(slicing.Crosshair):
@@ -342,10 +360,13 @@ class Crosshair2D(slicing.Crosshair):
 class View3DPanel(ViewPanel):
 
     def __init__(self, controller, parent):
-        super().__init__("3d", "3D", controller, config.BG_3D, parent)
+        super().__init__("3d", "3D", controller, themes.bg_3d(), parent)
         self.set_style(Style3D())
         self.plane_actors = {}
-        self.slices_visible = True
+        self.slices_visible = config.SHOW_SLICES_3D
+        self.box_visible = config.SHOW_BOX_3D
+        self.cursor_visible = config.SHOW_CURSOR_3D
+        self.interp = config.SLICE_INTERP_3D
         self.picker = vtkCellPicker()
         self.picker.SetTolerance(0.0005)
 
@@ -372,21 +393,37 @@ class View3DPanel(ViewPanel):
         self.sphere.SetVisibility(False)
         self.renderer.AddActor(self.sphere)
 
-        self.info = slicing.text_actor(size=config.TEXT_SIZE - 2)
+        self.info = slicing.text_actor(size=config.TEXT_SIZE - 2, color=themes.text_3d())
         slicing.place_text(self.info, 0.015, 0.015, "left", "bottom")
         self.renderer.AddViewProp(self.info)
+
+    def apply_prefs(self, prefs):
+        self.slices_visible = prefs.slices_3d
+        self.box_visible = prefs.box_3d
+        self.cursor_visible = prefs.cursor_3d
+        self.interp = prefs.interp_3d
+        for act in self.plane_actors.values():
+            act.SetVisibility(bool(self.slices_visible))
+            slicing.set_interpolation(act, self.interp)
+        self.outline.SetVisibility(bool(self.box_visible) and self.grid is not None)
+        self.sphere.SetVisibility(bool(self.cursor_visible) and self.grid is not None)
+
+    def apply_theme(self):
+        super().apply_theme()
+        self.renderer.SetBackground(*themes.bg_3d())
+        self.info.GetTextProperty().SetColor(*themes.text_3d())
 
     def set_scene(self, plane_images, grid):
         self.clear_scene()
         self.grid = grid
         for axis, plane in plane_images.items():
-            act = plane.make_actor(config.SLICE_INTERP_3D)
-            act.SetVisibility(self.slices_visible)
+            act = plane.make_actor(self.interp)
+            act.SetVisibility(bool(self.slices_visible))
             self.plane_actors[axis] = act
             self.renderer.AddViewProp(act)
         self.outline_src.SetBounds(*grid.bounds())
-        self.outline.SetVisibility(True)
-        self.sphere.SetVisibility(True)
+        self.outline.SetVisibility(bool(self.box_visible))
+        self.sphere.SetVisibility(bool(self.cursor_visible))
         self.reset_camera(render=False)
 
     def clear_scene(self):
@@ -431,11 +468,13 @@ class View3DPanel(ViewPanel):
         self.render()
 
     def set_outline_visible(self, flag):
-        self.outline.SetVisibility(bool(flag) and self.grid is not None)
+        self.box_visible = bool(flag)
+        self.outline.SetVisibility(self.box_visible and self.grid is not None)
         self.render()
 
     def set_cursor_visible(self, flag):
-        self.sphere.SetVisibility(bool(flag) and self.grid is not None)
+        self.cursor_visible = bool(flag)
+        self.sphere.SetVisibility(self.cursor_visible and self.grid is not None)
 
     def add_object(self, obj):
         if isinstance(obj, vtkProp):

@@ -11,6 +11,8 @@ panels and the three planes drawn in the 3D panel.
 """
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import matplotlib
 from matplotlib.colors import LinearSegmentedColormap
@@ -21,7 +23,7 @@ from vtkmodules.vtkRenderingCore import (vtkActor, vtkImageActor,
                                          vtkPolyDataMapper, vtkTextActor)
 
 from . import config
-from . import loaders
+from . import surfaces
 
 AXIS_NAMES = {0: "sagittal", 1: "coronal", 2: "axial"}
 NAME_TO_AXIS = {v: k for k, v in AXIS_NAMES.items()}
@@ -180,6 +182,41 @@ def aligned_array(layer):
     return res
 
 
+def label_array(layer):
+    """(int array, origin, spacing) of a label layer on its axis-aligned grid."""
+    arr, origin, spacing = aligned_array(layer)
+    arr = np.asarray(arr)
+    if not np.issubdtype(arr.dtype, np.integer):
+        arr = np.rint(np.nan_to_num(arr)).astype(np.int32)
+    return arr, origin, spacing
+
+
+def ensure_label_info(layer, report=None):
+    """Voxel counts and bounding boxes of every label (computed once per layer)."""
+    if layer.label_info is not None:
+        return layer.label_info
+    if report:
+        report(("status", f"Indexing labels of {layer.name} ..."))
+    t0 = time.time()
+    arr, _, spacing = label_array(layer)
+    layer.label_info = surfaces.label_stats(arr)
+    print(f"[labels] {layer.name}: {len(layer.label_info)} labels indexed in {time.time() - t0:.1f} s")
+    return layer.label_info
+
+
+def label_volume_mm3(layer, label):
+    _, _, spacing = aligned_array(layer)
+    count = layer.label_info.get(label, (0,))[0] if layer.label_info else 0
+    return float(count) * float(np.prod(spacing))
+
+
+def label_centroid(layer, label):
+    arr, origin, spacing = label_array(layer)
+    info = (layer.label_info or {}).get(label)
+    bbox = (info[1], info[2]) if info else None
+    return surfaces.label_centroid(arr, origin, spacing, label, bbox)
+
+
 # =========================================================================
 # colour
 # =========================================================================
@@ -202,15 +239,41 @@ def cmap_table(name):
     return t
 
 
+def _shift_or(e):
+    out = e.copy()
+    out[1:, :] |= e[:-1, :]
+    out[:-1, :] |= e[1:, :]
+    out[:, 1:] |= e[:, :-1]
+    out[:, :-1] |= e[:, 1:]
+    return out
+
+
+def _outline(lab, width=1):
+    """Pixels whose label differs from a 4-neighbour (label borders), `width` px wide."""
+    e = np.zeros(lab.shape, dtype=bool)
+    e[1:, :] |= lab[1:, :] != lab[:-1, :]
+    e[:-1, :] |= lab[:-1, :] != lab[1:, :]
+    e[:, 1:] |= lab[:, 1:] != lab[:, :-1]
+    e[:, :-1] |= lab[:, :-1] != lab[:, 1:]
+    for _ in range(max(int(width), 1) - 1):
+        e = _shift_or(e)
+    return e
+
+
 def colorize(layer, vals):
     """RGB float32 (..., 3) in [0, 1] and alpha float32 (...) for sampled values."""
     valid = np.isfinite(vals)
     if layer.cmap == "lut":
         lab = np.where(valid, vals, 0.0).astype(np.int64)
         lab = np.clip(lab, 0, None)
-        table = loaders.label_color_table(int(lab.max()) if lab.size else 0)
+        table = layer.lut.table(int(lab.max()) if lab.size else 0)
         rgb = table[np.clip(lab, 0, table.shape[0] - 1)]
-        alpha = (valid & (lab != 0)).astype(np.float32) * layer.opacity
+        show = valid & (lab != 0)
+        if layer.hidden_labels:
+            show &= ~np.isin(lab, np.fromiter(layer.hidden_labels, dtype=np.int64))
+        if layer.outline:
+            show &= _outline(np.where(show, lab, 0), config.LABEL_OUTLINE_WIDTH)
+        alpha = show.astype(np.float32) * layer.opacity
         return rgb, alpha
     table = cmap_table(layer.cmap)
     span = layer.vmax - layer.vmin
@@ -276,11 +339,19 @@ class PlaneImage:
         act = vtkImageActor()
         act.GetMapper().SetInputData(self.image)
         act.SetDisplayExtent(*self.extent)
-        if interpolation == "linear":
-            act.GetProperty().SetInterpolationTypeToLinear()
-        else:
-            act.GetProperty().SetInterpolationTypeToNearest()
+        set_interpolation(act, interpolation)
         return act
+
+
+def set_interpolation(image_actor, mode):
+    """nearest = voxels; linear / cubic = de-voxelised display of the RGB plane."""
+    prop = image_actor.GetProperty()
+    if mode == "cubic":
+        prop.SetInterpolationTypeToCubic()
+    elif mode == "linear":
+        prop.SetInterpolationTypeToLinear()
+    else:
+        prop.SetInterpolationTypeToNearest()
 
 
 class Crosshair:

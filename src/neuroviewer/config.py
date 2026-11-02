@@ -9,7 +9,10 @@ your own copy, which overrides these defaults at start-up:
     neuroviewer --config-path       # prints where it lives
 
 The user file is plain Python with the same constant names; delete the lines
-you do not change. Its location is $NEUROVIEWER_CONFIG if set, otherwise
+you do not change. Choices made in the Preferences menu (theme, viewer
+options, interpolation, surface smoothing, loaded LUTs) are remembered per
+user and take precedence over these defaults; Preferences > Reset
+preferences returns to them. Its location is $NEUROVIEWER_CONFIG if set, otherwise
 ~/.config/neuroviewer/config.py (Linux/macOS) or %APPDATA%/neuroviewer/config.py
 (Windows).
 
@@ -22,7 +25,8 @@ import runpy
 APP_TITLE = "Neuroviewer"
 WINDOW_SIZE = (1720, 1020)
 START_DIR = ""                 # empty string -> user home folder
-DARK_THEME = True
+THEME = "dark"                 # "dark" or "light" (first-run default)
+DARK_THEME = True              # kept for old user configs; False also selects "light"
 
 # ----------------------------------------------------------------- files
 VOLUME_EXTENSIONS = (".nii", ".nii.gz", ".mgz", ".mgh", ".img", ".hdr",
@@ -49,8 +53,16 @@ SAGITTAL_ANTERIOR_LEFT = True
 VIEW3D_DIRECTION = (-1.0, 0.65, 0.45)   # camera direction from the centre
 BG_2D = (0.0, 0.0, 0.0)
 BG_3D = (0.07, 0.07, 0.09)
-SLICE_INTERP_2D = "nearest"    # "nearest" or "linear"
+BG_3D_LIGHT = (0.92, 0.92, 0.94)
+# "nearest" shows the voxels; "linear" / "cubic" de-voxelise the slices
+SLICE_INTERP_2D = "nearest"
 SLICE_INTERP_3D = "linear"
+SHOW_CROSSHAIR_2D = True
+SHOW_ORIENTATION_2D = True
+SHOW_SLICE_INFO_2D = True
+SHOW_SLICES_3D = True
+SHOW_BOX_3D = True
+SHOW_CURSOR_3D = True
 CROSSHAIR_COLOR = (1.0, 0.30, 0.30)
 CROSSHAIR_WIDTH = 1.5
 CURSOR_SPHERE_RADIUS = 1.6
@@ -76,6 +88,11 @@ LABEL_NAME_HINTS = ("aseg", "aparc", "wmparc", "ribbon", "dseg", "label",
                     "thalamic", "brainstemss")
 LABEL_MAX_UNIQUE = 4000
 FREESURFER_LUT_PATH = ""       # empty -> $FREESURFER_HOME/FreeSurferColorLUT.txt
+# A LUT next to a volume with the same stem is loaded with it
+# (atlas.nii.gz + atlas.txt, sub-01_dseg.nii.gz + sub-01_dseg.tsv, ...)
+LUT_SIDECAR_SUFFIXES = (".tsv", ".txt", ".csv", ".lut", ".ctbl", ".label",
+                        "_LUT.txt", "_lut.txt", "_lut.tsv")
+LABEL_OUTLINE_WIDTH = 1        # pixels of the "outline" label display
 
 # ----------------------------------------------------------------- 3D scene
 SURFACE_COLORS = {"pial": (0.93, 0.78, 0.45), "white": (0.92, 0.92, 0.92),
@@ -87,8 +104,15 @@ TRACT_LINE_WIDTH = 1.0
 VR_ALPHA_RAMP = (0.0, 0.02, 0.10, 0.30, 0.60)   # opacity from vmin to vmax
 VR_CMAP_FOR_LABELS = "jet"
 
+# ----------------------------------------------------------------- organic surfaces
+# Used by the ROI 3D surfaces and by the isosurface / label-surface tools.
+SURF_SMOOTHING = 0.5           # 0 = raw voxel faces ... 1 = very smooth (windowed sinc)
+SURF_SMOOTH_ITER = 20          # windowed-sinc iterations
+SURF_INFLATE = 0               # Laplacian "inflate" iterations, volume radius kept; 0 = off
+SURF_INFLATE_RELAX = 0.2
+ROI_SURFACE_NOTE = 60          # print a note when more ROI surfaces than this are built
+
 # ----------------------------------------------------------------- tools
-SURF_SMOOTH_ITER = 30
 ISO_COLOR = (0.85, 0.80, 0.70)
 ISO_ALPHA = 1.0
 DEFAULT_LABEL_SURFACES = "17 53"          # left/right hippocampus

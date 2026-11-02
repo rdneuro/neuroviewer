@@ -1,0 +1,317 @@
+"""
+roipanel.py - the ROIs tab: choose which labels of a label map are shown.
+
+Lists every label present in the active label layer with its LUT colour,
+name and volume. What is unchecked disappears from the 2D views, the 3D
+slices, the volume rendering and the ROI 3D surfaces.
+
+  * click checkboxes, or select rows (drag over them, Shift/Ctrl click) and
+    press Space or use "Show selected" / "Hide selected";
+  * the filter box narrows the list by name or ID; All / None / Invert act
+    on the rows currently listed;
+  * the IDs box takes numbers and ranges ("17 53", "1000-1035") to show only,
+    add or hide those labels; "Copy set" / "Paste set" carry the shown set
+    to another volume (it also goes to the system clipboard as text);
+  * double click a row to move the cursor to the centre of that ROI.
+"""
+from __future__ import annotations
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from . import luts
+
+_CHECKED = QtCore.Qt.CheckState.Checked
+_UNCHECKED = QtCore.Qt.CheckState.Unchecked
+_ROLE = QtCore.Qt.ItemDataRole.UserRole
+
+
+class _Item(QtWidgets.QTreeWidgetItem):
+    """Tree row that sorts ID and volume columns numerically."""
+
+    def __lt__(self, other):
+        col = self.treeWidget().sortColumn() if self.treeWidget() else 0
+        if col in (0, 2):
+            a = self.data(col, _ROLE)
+            b = other.data(col, _ROLE)
+            if a is not None and b is not None:
+                return float(a) < float(b)
+        return super().__lt__(other)
+
+
+class LabelTree(QtWidgets.QTreeWidget):
+    """Tree whose Space key toggles the checkboxes of all selected rows."""
+
+    def keyPressEvent(self, event):
+        if event.key() == QtCore.Qt.Key.Key_Space:
+            rows = self.selectedItems()
+            if rows:
+                target = _CHECKED if any(r.checkState(0) == _UNCHECKED for r in rows) else _UNCHECKED
+                for r in rows:
+                    r.setCheckState(0, target)
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+
+def _swatch(rgb):
+    pix = QtGui.QPixmap(12, 12)
+    pix.fill(QtGui.QColor(*rgb))
+    return QtGui.QIcon(pix)
+
+
+class RoiPanel(QtWidgets.QWidget):
+    selectionChanged = QtCore.Signal()
+    surfacesToggled = QtCore.Signal(bool)
+    gotoLabel = QtCore.Signal(int)
+
+    _clipboard = None          # shown-label set shared by every layer
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.layer = None
+        self.volume_of = None   # callable(layer, label) -> mm3, set by the window
+        self._items = {}
+        self._debounce = QtCore.QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(80)
+        self._debounce.timeout.connect(self._commit)
+
+        v = QtWidgets.QVBoxLayout(self)
+        v.setContentsMargins(2, 4, 2, 2)
+        self.info = QtWidgets.QLabel("Select a label layer (colormap 'lut').")
+        self.info.setWordWrap(True)
+        v.addWidget(self.info)
+
+        self.filter = QtWidgets.QLineEdit()
+        self.filter.setPlaceholderText("Filter by name or ID (e.g. hippo, 17)")
+        self.filter.setClearButtonEnabled(True)
+        self.filter.textChanged.connect(self._apply_filter)
+        v.addWidget(self.filter)
+
+        self.tree = LabelTree()
+        self.tree.setColumnCount(3)
+        self.tree.setHeaderLabels(["ID", "Name", "Volume (mm3)"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tree.setSortingEnabled(True)
+        self.tree.sortByColumn(0, QtCore.Qt.SortOrder.AscendingOrder)
+        self.tree.header().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.setToolTip("Drag over rows (or Shift/Ctrl click) to select them, then press Space\n"
+                             "or use Show/Hide selected. Double click a ROI to move the cursor to it.")
+        self.tree.itemChanged.connect(self._item_changed)
+        self.tree.itemDoubleClicked.connect(self._double_clicked)
+        v.addWidget(self.tree, 1)
+
+        row = QtWidgets.QHBoxLayout()
+        for text, tip, fn in (("All", "Show every listed ROI", lambda: self._set_listed(True)),
+                              ("None", "Hide every listed ROI", lambda: self._set_listed(False)),
+                              ("Invert", "Invert the listed ROIs", self._invert_listed)):
+            b = QtWidgets.QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        v.addLayout(row)
+        row = QtWidgets.QHBoxLayout()
+        b = QtWidgets.QPushButton("Show selected")
+        b.setToolTip("Check the highlighted rows (Space toggles them)")
+        b.clicked.connect(lambda: self._set_selected(True))
+        row.addWidget(b)
+        b = QtWidgets.QPushButton("Hide selected")
+        b.clicked.connect(lambda: self._set_selected(False))
+        row.addWidget(b)
+        v.addLayout(row)
+
+        box = QtWidgets.QGroupBox("By ID")
+        bl = QtWidgets.QVBoxLayout(box)
+        bl.setContentsMargins(4, 4, 4, 4)
+        self.ids_edit = QtWidgets.QLineEdit()
+        self.ids_edit.setPlaceholderText("17 53  or  1000-1035  (Enter = show only)")
+        self.ids_edit.returnPressed.connect(lambda: self._apply_ids("only"))
+        bl.addWidget(self.ids_edit)
+        row = QtWidgets.QHBoxLayout()
+        for text, mode, tip in (("Show only", "only", "Show exactly these IDs"),
+                                ("Add", "add", "Also show these IDs"),
+                                ("Hide", "hide", "Hide these IDs")):
+            b = QtWidgets.QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda checked=False, m=mode: self._apply_ids(m))
+            row.addWidget(b)
+        bl.addLayout(row)
+        row = QtWidgets.QHBoxLayout()
+        b = QtWidgets.QPushButton("Copy set")
+        b.setToolTip("Remember the shown IDs (also copied to the clipboard as text)")
+        b.clicked.connect(self._copy_set)
+        row.addWidget(b)
+        b = QtWidgets.QPushButton("Paste set")
+        b.setToolTip("Show only the copied IDs in this volume")
+        b.clicked.connect(self._paste_set)
+        row.addWidget(b)
+        bl.addLayout(row)
+        v.addWidget(box)
+
+        self.chk_surf = QtWidgets.QCheckBox("Render shown ROIs as 3D surfaces")
+        self.chk_surf.setToolTip("Organic surfaces of the shown ROIs in the 3D view "
+                                 "(smoothing / inflate: Preferences > 3D surfaces)")
+        self.chk_surf.toggled.connect(self.surfacesToggled.emit)
+        v.addWidget(self.chk_surf)
+        self.set_layer(None)
+
+    # ------------------------------------------------------------ population
+    def set_layer(self, layer):
+        self.layer = layer
+        usable = layer is not None and layer.cmap == "lut" and layer.label_info is not None
+        for w in (self.filter, self.tree, self.ids_edit, self.chk_surf):
+            w.setEnabled(usable)
+        for b in self.findChildren(QtWidgets.QPushButton):
+            b.setEnabled(usable)
+        self.tree.blockSignals(True)
+        self.tree.setSortingEnabled(False)
+        self.tree.clear()
+        self._items = {}
+        if usable:
+            lut = layer.lut
+            for lab in layer.present_labels():
+                it = _Item([str(lab), lut.label_name(lab), ""])
+                it.setFlags(it.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+                it.setCheckState(0, _UNCHECKED if lab in layer.hidden_labels else _CHECKED)
+                it.setIcon(0, _swatch(lut.rgb255(lab)))
+                it.setData(0, _ROLE, int(lab))
+                if self.volume_of is not None:
+                    vol = self.volume_of(layer, lab)
+                    it.setText(2, f"{vol:,.0f}")
+                    it.setData(2, _ROLE, float(vol))
+                it.setTextAlignment(2, int(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter))
+                self.tree.addTopLevelItem(it)
+                self._items[lab] = it
+            # check box + swatch + ID: the style sheet indicator is wider than Qt's size hint
+            self.tree.resizeColumnToContents(0)
+            self.tree.setColumnWidth(0, max(self.tree.columnWidth(0) + 14, 76))
+            self.tree.resizeColumnToContents(2)
+        self.tree.setSortingEnabled(True)
+        self.tree.blockSignals(False)
+        self.chk_surf.blockSignals(True)
+        self.chk_surf.setChecked(bool(layer is not None and layer.show_surfaces))
+        self.chk_surf.blockSignals(False)
+        self._apply_filter(self.filter.text())
+        self._update_info()
+
+    def refresh_names(self):
+        """LUT changed: update names and swatches in place."""
+        if self.layer is None:
+            return
+        lut = self.layer.lut
+        self.tree.blockSignals(True)
+        for lab, it in self._items.items():
+            it.setText(1, lut.label_name(lab))
+            it.setIcon(0, _swatch(lut.rgb255(lab)))
+        self.tree.blockSignals(False)
+        self._apply_filter(self.filter.text())
+
+    def set_busy(self, text):
+        self.info.setText(text)
+
+    def _update_info(self):
+        L = self.layer
+        if L is None:
+            self.info.setText("No layer selected.")
+        elif L.cmap != "lut":
+            self.info.setText(f"{L.name} is not shown as a label map. Set its colormap to 'lut' "
+                              "(Display tab) to choose ROIs.")
+        elif L.label_info is None:
+            self.info.setText(f"Indexing the labels of {L.name} ...")
+        else:
+            n = len(L.label_info)
+            shown = n - len([x for x in L.hidden_labels if x in L.label_info])
+            self.info.setText(f"{L.name} | LUT: {L.lut.name}\n{shown} of {n} ROIs shown")
+
+    # ------------------------------------------------------------ editing
+    def _listed(self):
+        return [it for it in self._items.values() if not it.isHidden()]
+
+    def _set_listed(self, flag):
+        self._bulk([(it, flag) for it in self._listed()])
+
+    def _invert_listed(self):
+        self._bulk([(it, it.checkState(0) == _UNCHECKED) for it in self._listed()])
+
+    def _set_selected(self, flag):
+        self._bulk([(it, flag) for it in self.tree.selectedItems()])
+
+    def _bulk(self, pairs):
+        self.tree.blockSignals(True)
+        for it, flag in pairs:
+            it.setCheckState(0, _CHECKED if flag else _UNCHECKED)
+        self.tree.blockSignals(False)
+        self._commit()
+
+    def _item_changed(self, item, column):
+        if column == 0:
+            self._debounce.start()
+
+    def _commit(self):
+        if self.layer is None:
+            return
+        hidden = {lab for lab, it in self._items.items() if it.checkState(0) == _UNCHECKED}
+        if hidden != self.layer.hidden_labels:
+            self.layer.hidden_labels = hidden
+            self._update_info()
+            self.selectionChanged.emit()
+
+    def set_shown(self, shown):
+        """Show exactly `shown` (labels absent from the volume are ignored)."""
+        if self.layer is None:
+            return
+        shown = set(shown)
+        self._bulk([(it, lab in shown) for lab, it in self._items.items()])
+
+    def _apply_ids(self, mode):
+        if self.layer is None:
+            return
+        ids = luts.parse_ids(self.ids_edit.text())
+        present = set(self._items)
+        missing = sorted(ids - present)
+        if missing:
+            print(f"[rois] not in {self.layer.name}: {luts.format_ids(missing)}")
+        current = set(self.layer.visible_labels())
+        if mode == "only":
+            shown = ids & present
+        elif mode == "add":
+            shown = current | (ids & present)
+        else:
+            shown = current - ids
+        self.set_shown(shown)
+
+    def _copy_set(self):
+        if self.layer is None:
+            return
+        shown = set(self.layer.visible_labels())
+        RoiPanel._clipboard = shown
+        text = luts.format_ids(shown)
+        QtWidgets.QApplication.clipboard().setText(text)
+        self.ids_edit.setText(text)
+        print(f"[rois] copied {len(shown)} IDs: {text}")
+
+    def _paste_set(self):
+        ids = RoiPanel._clipboard
+        if ids is None:
+            ids = luts.parse_ids(QtWidgets.QApplication.clipboard().text() or "")
+        if not ids:
+            print("[rois] nothing to paste (copy a set first)")
+            return
+        self.ids_edit.setText(luts.format_ids(ids))
+        self.set_shown(ids)
+
+    # ------------------------------------------------------------ misc
+    def _apply_filter(self, text):
+        t = (text or "").strip().lower()
+        for lab, it in self._items.items():
+            ok = not t or t in it.text(1).lower() or t == str(lab) or str(lab).startswith(t)
+            it.setHidden(not ok)
+
+    def _double_clicked(self, item, column):
+        lab = item.data(0, _ROLE)
+        if lab is not None:
+            self.gotoLabel.emit(int(lab))
