@@ -67,6 +67,17 @@ class LUT:
             return self.entries[v][1]
         return fallback_color(v)
 
+    def set_entry(self, value, name, rgb=None):
+        """Add or change one label (new labels from split, SLIC, drawing ...)."""
+        v = int(value)
+        rgb = tuple(int(c) for c in rgb) if rgb is not None else fallback_color(v)
+        self.entries[v] = (str(name), rgb)
+        self._table = np.zeros((0, 3), dtype=np.float32)
+
+    def copy(self, name):
+        """Independent copy (registered under a unique name) that edits can extend."""
+        return register(LUT(_unique_name(name), dict(self.entries), ""))
+
     def table(self, max_label):
         """float32 (n, 3) colours in [0, 1] indexed by label, n > max_label."""
         n = int(min(max(int(max_label), 0) + 1, _TABLE_CAP))
@@ -188,10 +199,21 @@ def _parse_whitespace(lines):
     return entries, skipped
 
 
+def _parse_fsl_xml(text):
+    """FSL atlas description (<label index="0" ...>Name</label>); image value = index + 1."""
+    entries = {}
+    for m in re.finditer(r'<label[^>]*\bindex="(\d+)"[^>]*>([^<]*)</label>', text):
+        idx = int(m.group(1)) + 1
+        entries[idx] = (m.group(2).strip() or f"label {idx}", None)
+    return entries
+
+
 def parse_lut_file(path):
     """Return (entries {idx: (name, (r,g,b) or None)}, format name, skipped lines)."""
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         raw = fh.read().splitlines()
+    if path.lower().endswith(".xml"):
+        return _parse_fsl_xml("\n".join(raw)), "FSL atlas XML", 0
     lines = [ln.strip() for ln in raw]
     lines = [ln for ln in lines if ln and not ln.startswith("#")]
     ext = os.path.splitext(path)[1].lower()
@@ -284,6 +306,29 @@ def get(name):
 def names():
     default_lut()
     return list(REGISTRY.keys())
+
+
+def shade(rgb, k, n):
+    """Variant k of n of a parent colour (lighter / darker steps) for split parts."""
+    rgb = np.asarray(rgb, dtype=float) / 255.0
+    h, s, v = colorsys.rgb_to_hsv(*rgb)
+    if n <= 1:
+        return tuple(int(c) for c in np.asarray(rgb) * 255)
+    f = k / (n - 1)
+    v2 = float(np.clip(0.45 + 0.55 * f if v > 0.2 else 0.35 + 0.65 * f, 0.15, 1.0))
+    h2 = (h + 0.06 * (f - 0.5)) % 1.0
+    r, g, b = colorsys.hsv_to_rgb(h2, max(s, 0.35), v2)
+    return (int(r * 255), int(g * 255), int(b * 255))
+
+
+def write_tsv(lut, labels, path):
+    """BIDS-style colour table (index, name, color) for the given labels."""
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("index\tname\tcolor\n")
+        for v in sorted(int(x) for x in labels):
+            r, g, b = lut.rgb255(v)
+            fh.write(f"{v}\t{lut.label_name(v)}\t#{r:02x}{g:02x}{b:02x}\n")
+    return path
 
 
 def find_sidecar(volume_path):

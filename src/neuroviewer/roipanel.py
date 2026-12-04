@@ -12,7 +12,10 @@ slices, the volume rendering and the ROI 3D surfaces.
   * the IDs box takes numbers and ranges ("17 53", "1000-1035") to show only,
     add or hide those labels; "Copy set" / "Paste set" carry the shown set
     to another volume (it also goes to the system clipboard as text);
-  * double click a row to move the cursor to the centre of that ROI.
+  * double click a row to move the cursor to the centre of that ROI;
+  * right click a row (or a selection) for split / merge / rename / delete,
+    drawing with that label, metrics and spectral descriptors;
+  * the ROI under the cursor is shown in bold.
 """
 from __future__ import annotations
 
@@ -63,6 +66,7 @@ class RoiPanel(QtWidgets.QWidget):
     selectionChanged = QtCore.Signal()
     surfacesToggled = QtCore.Signal(bool)
     gotoLabel = QtCore.Signal(int)
+    actionRequested = QtCore.Signal(str, list)
 
     _clipboard = None          # shown-label set shared by every layer
 
@@ -71,6 +75,7 @@ class RoiPanel(QtWidgets.QWidget):
         self.layer = None
         self.volume_of = None   # callable(layer, label) -> mm3, set by the window
         self._items = {}
+        self._bold = None
         self._debounce = QtCore.QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(80)
@@ -103,6 +108,8 @@ class RoiPanel(QtWidgets.QWidget):
                              "or use Show/Hide selected. Double click a ROI to move the cursor to it.")
         self.tree.itemChanged.connect(self._item_changed)
         self.tree.itemDoubleClicked.connect(self._double_clicked)
+        self.tree.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._context_menu)
         v.addWidget(self.tree, 1)
 
         row = QtWidgets.QHBoxLayout()
@@ -171,10 +178,14 @@ class RoiPanel(QtWidgets.QWidget):
         self.tree.setSortingEnabled(False)
         self.tree.clear()
         self._items = {}
+        self._bold = None
         if usable:
             lut = layer.lut
             for lab in layer.present_labels():
-                it = _Item([str(lab), lut.label_name(lab), ""])
+                note = layer.notes.get(lab, "")
+                it = _Item([str(lab), lut.label_name(lab) + (" *" if note else ""), ""])
+                if note:
+                    it.setToolTip(1, note)
                 it.setFlags(it.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
                 it.setCheckState(0, _UNCHECKED if lab in layer.hidden_labels else _CHECKED)
                 it.setIcon(0, _swatch(lut.rgb255(lab)))
@@ -205,7 +216,9 @@ class RoiPanel(QtWidgets.QWidget):
         lut = self.layer.lut
         self.tree.blockSignals(True)
         for lab, it in self._items.items():
-            it.setText(1, lut.label_name(lab))
+            note = self.layer.notes.get(lab, "")
+            it.setText(1, lut.label_name(lab) + (" *" if note else ""))
+            it.setToolTip(1, note)
             it.setIcon(0, _swatch(lut.rgb255(lab)))
         self.tree.blockSignals(False)
         self._apply_filter(self.filter.text())
@@ -315,3 +328,79 @@ class RoiPanel(QtWidgets.QWidget):
         lab = item.data(0, _ROLE)
         if lab is not None:
             self.gotoLabel.emit(int(lab))
+
+    # ------------------------------------------------------------ cursor + context menu
+    def selected_labels(self):
+        return [int(it.data(0, _ROLE)) for it in self.tree.selectedItems() if it.data(0, _ROLE) is not None]
+
+    def highlight(self, label):
+        """Bold row for the ROI under the cursor (selection untouched)."""
+        it = self._items.get(label) if label is not None else None
+        if it is self._bold:
+            return
+        self.tree.blockSignals(True)
+        if self._bold is not None:
+            for c in range(3):
+                f = self._bold.font(c)
+                f.setBold(False)
+                self._bold.setFont(c, f)
+        self._bold = it
+        if it is not None:
+            for c in range(3):
+                f = it.font(c)
+                f.setBold(True)
+                it.setFont(c, f)
+            if not it.isHidden():
+                self.tree.scrollToItem(it)
+        self.tree.blockSignals(False)
+
+    def _context_menu(self, pos):
+        if self.layer is None or not self._items:
+            return
+        item = self.tree.itemAt(pos)
+        sel = self.selected_labels()
+        if item is not None and int(item.data(0, _ROLE)) not in sel:
+            self.tree.setCurrentItem(item)
+            sel = [int(item.data(0, _ROLE))]
+        if not sel:
+            return
+        lut = self.layer.lut
+        one = len(sel) == 1
+        menu = QtWidgets.QMenu(self)
+        head = menu.addAction(f"{lut.label_name(sel[0])} ({sel[0]})" if one else f"{len(sel)} ROIs selected")
+        head.setEnabled(False)
+        menu.addSeparator()
+        actions = {}
+        sub = menu.addMenu("Split ROI")
+        sub.setEnabled(one)
+        for key, text in (("split_kmeans", "k-means (compact parts)..."),
+                          ("split_axis", "Along an axis (ant/post, sup/inf, long axis)..."),
+                          ("split_neighbours", "By neighbouring structures (nearest landmark)..."),
+                          ("split_line", "By a line drawn in a 2D view")):
+            actions[sub.addAction(text)] = key
+        a = menu.addAction("Merge selected ROIs into one")
+        a.setEnabled(len(sel) >= 2)
+        actions[a] = "merge"
+        a = menu.addAction("Rename / colour / note...")
+        a.setEnabled(one)
+        actions[a] = "edit"
+        actions[menu.addAction("Delete (set to 0)")] = "delete"
+        menu.addSeparator()
+        a = menu.addAction("Draw with this label")
+        a.setEnabled(one)
+        actions[a] = "draw"
+        a = menu.addAction("Go to ROI")
+        a.setEnabled(one)
+        actions[a] = "goto"
+        actions[menu.addAction("Show only these")] = "show_only"
+        menu.addSeparator()
+        actions[menu.addAction("Metrics (volume, area, curvature)...")] = "metrics"
+        actions[menu.addAction("Spectral descriptors (HKS / WKS / Dirac)...")] = "spectral"
+        chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
+        key = actions.get(chosen)
+        if key == "show_only":
+            self.set_shown(sel)
+        elif key == "goto":
+            self.gotoLabel.emit(sel[0])
+        elif key:
+            self.actionRequested.emit(key, sel)

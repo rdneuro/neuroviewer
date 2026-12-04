@@ -4,6 +4,60 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-04
+
+### Added
+- **Draw panel** (Edit > Draw, `Ctrl+D`): manual contouring of label maps with
+  brush, eraser, 3D brush, polygon, cut line and pins; shape-based
+  interpolation between drawn slices; fill holes; label names, colours and
+  notes; live volume and surface area of the current label; undo / redo
+  (`Ctrl+Z` / `Ctrl+Shift+Z`). New empty label layers on the display grid.
+- **Save layer as** (`Ctrl+S`): NIfTI or MGZ, plus a `.tsv` LUT and
+  `_annotations.json` (notes and pins, read back on load).
+- **ROI editing** from the right-click menu of the ROIs tab: split by
+  k-means, along an axis (ant/post, sup/inf, left/right, long axis), by
+  neighbouring structures or by a drawn line; merge; rename / recolour /
+  annotate; delete.
+- **ANTs registration** (antspyx or the ANTs CLI): to templates (TemplateFlow
+  MNI152 / OASIS30ANTs, FSL MNI152, FreeSurfer MNI305, any file), layer to
+  layer (CT -> MR), apply saved transforms forward or inverse, bring label
+  maps along.
+- **Reparcellation** with an atlas (Schaefer2018 100-1000, Harvard-Oxford,
+  custom): cortex replaced, subcortical labels kept, FreeSurfer-like
+  numbering (lh 1001.., rh 2001..).
+- **SLIC supervoxels** inside a mask or per ROI.
+- **Image fusion**: blend modes (checker, add, difference) and Merge images
+  (weighted mean, max, min, difference, CT bone on MR, 3D checkerboard);
+  resample a layer to another grid; display grid from any layer.
+- **Measurements**: ROI under the cursor with volume and surface area in the
+  status bar (bold in the ROIs tab); ROI metrics table (volume, area,
+  sphericity, mean / Gaussian curvature, Euler characteristic, centroid).
+- **Spectral descriptors** on ROI surfaces: HKS, WKS and the extrinsic Dirac
+  kernel signature, with shared scales across ROIs, coloured in 3D at any
+  scale; SpectralBrain is used as the engine when installed.
+- **File > Export > Metrics**: volume, surface, curvature (CSV), HKS / WKS /
+  Dirac (vertex and summary CSV + 4D NIfTI).
+- FSL atlas XML files as LUTs. Optional extras `registration` and `all`.
+
+### Changed
+- Menus: Edit, Image, Labels and Analysis added; Draw button in the toolbar.
+- Background jobs run on Python threads; computations on layers and meshes
+  run one at a time.
+
+### Fixed
+- Crash (heap corruption) when pybind11-based SciPy functions ran in Qt
+  thread-pool threads.
+
+## [0.2.1] - 2026-11-02
+
+### Fixed
+- Crash at start-up in Wayland sessions (`vtkXOpenGLRenderWindow: The result
+  is out of range` followed by `X Error: BadWindow`). Qt 6 chose its
+  "wayland" platform, whose window ids are Wayland surface pointers that
+  VTK's X11 render window cannot use. On Linux Neuroviewer now runs Qt on
+  `xcb` (XWayland) when the session is Wayland or `QT_QPA_PLATFORM` asks for
+  wayland; `NEUROVIEWER_QT_PLATFORM` forces any other platform.
+
 ## [0.2.0] - 2026-11-01
 
 ### Added

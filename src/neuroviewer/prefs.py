@@ -29,6 +29,7 @@ class Prefs:
     surf_smoothing: float = field(default_factory=lambda: config.SURF_SMOOTHING)
     surf_inflate: int = field(default_factory=lambda: config.SURF_INFLATE)
     lut_paths: list = field(default_factory=list)
+    template_paths: list = field(default_factory=list)
 
 
 _GROUP = "prefs"

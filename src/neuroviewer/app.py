@@ -10,9 +10,12 @@ tree + recursive search), volumes become layers (right panel, with Display
 and ROIs tabs), and the main view can be swapped among 3D / sagittal /
 coronal / axial by clicking a panel title (or Ctrl+1..4).
 
-Menus: File (open, LUTs, screenshot), View (layout, main view, clean 3D,
-panels), Preferences (appearance, viewer options, slice interpolation, 3D
-surface smoothing / inflate), Tools (registered tools), Help.
+Menus: File (open, LUTs, save layer, export metrics, screenshot), Edit (undo,
+Draw panel, new label layer), View (layout, main view, clean 3D, display grid,
+panels), Image (ANTs registration, blend modes, merge, resample), Labels
+(reparcellate, SLIC supervoxels, split / merge ROIs), Analysis (ROI metrics,
+spectral descriptors), Preferences, Tools (registered tools), Help.
+The 0.3 features live in features.py (mixed into MainWindow).
 """
 from __future__ import annotations
 
@@ -21,6 +24,8 @@ import os
 import sys
 import time
 import traceback
+import warnings
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 os.environ["QT_API"] = "pyside6"
@@ -66,6 +71,41 @@ def _setup_qt_plugins():
         print(f"      {cand}")
 
 
+def _setup_qt_platform():
+    """Run Qt on X11 (xcb) on Linux, through XWayland in Wayland sessions.
+
+    VTK's Linux render window (vtkXOpenGLRenderWindow) draws into X11
+    windows. On the Qt "wayland" platform, QWidget.winId() is a Wayland
+    surface pointer, not an X window id: VTK cannot convert it ("The result
+    is out of range, failed to get the converted tmp") and X then aborts
+    with "BadWindow (invalid Window parameter)". Qt 6 picks "wayland" by
+    itself whenever WAYLAND_DISPLAY is set, and some desktops also export
+    QT_QPA_PLATFORM=wayland, so the platform is switched to xcb here.
+    NEUROVIEWER_QT_PLATFORM=<name> forces any platform (e.g. offscreen).
+    """
+    if not sys.platform.startswith("linux"):
+        return
+    forced = os.environ.get("NEUROVIEWER_QT_PLATFORM", "").strip()
+    if forced:
+        os.environ["QT_QPA_PLATFORM"] = forced
+        print(f"[qt] platform forced by NEUROVIEWER_QT_PLATFORM: {forced}")
+        return
+    current = os.environ.get("QT_QPA_PLATFORM", "").strip()
+    wayland_session = bool(os.environ.get("WAYLAND_DISPLAY")) or \
+        os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+    if current and "wayland" not in current.lower():
+        return                                   # xcb, offscreen, vnc, ... kept
+    if not current and not wayland_session:
+        return                                   # plain X11 session: Qt uses xcb
+    os.environ["QT_QPA_PLATFORM"] = "xcb"
+    why = f"QT_QPA_PLATFORM was {current!r}" if current else "Wayland session"
+    print(f"[qt] {why}; using xcb (XWayland) because VTK renders into X11 windows")
+    if not os.environ.get("DISPLAY"):
+        print("[qt] WARNING: DISPLAY is not set, so XWayland may be off. Enable "
+              "XWayland in your compositor, or log in to an X11 session.")
+
+
+_setup_qt_platform()
 _setup_qt_plugins()
 
 import dataclasses  # noqa: E402
@@ -88,6 +128,7 @@ from . import surfaces  # noqa: E402
 from . import themes  # noqa: E402
 from . import tools  # noqa: E402
 from . import views  # noqa: E402
+from .features import FeaturesMixin  # noqa: E402
 from .roipanel import RoiPanel  # noqa: E402
 
 import vedo  # noqa: E402
@@ -108,7 +149,12 @@ Ctrl+1..4: 3D / sagittal / coronal / axial in the main position<br>
 Ctrl+K: clean 3D view (objects only) &nbsp;|&nbsp; Ctrl+R: reset views &nbsp;|&nbsp; Ctrl+G: go to RAS<br><br>
 <b>ROIs tab</b><br>
 drag over rows (or Shift/Ctrl click) and press Space to show/hide them;
-double click a ROI to move the cursor to it."""
+double click a ROI to move the cursor to it; right click: split, merge, rename,
+delete, draw with it, metrics, spectral descriptors.<br><br>
+<b>Draw panel</b> (Ctrl+D)<br>
+left button = tool (brush, eraser, 3D brush, polygon, cut line, pin); Ctrl + left moves the cursor;
+polygon: double click or Enter fills, Esc cancels; Ctrl+Z / Ctrl+Shift+Z undo / redo.<br>
+Draw contours every few slices, then "Interpolate slices" makes the 3D object."""
 
 
 # =========================================================================
@@ -120,15 +166,13 @@ class WorkerSignals(QtCore.QObject):
     progress = QtCore.Signal(object)
 
 
-class FuncWorker(QtCore.QRunnable):
-    """Runs fn(*args, report=emit) in the thread pool."""
+class FuncWorker:
+    """Runs fn(*args, report=emit) on an executor thread; results come back as Qt signals."""
 
     def __init__(self, fn, *args):
-        super().__init__()
         self.fn = fn
         self.args = args
         self.signals = WorkerSignals()
-        self.setAutoDelete(False)
 
     def run(self):
         try:
@@ -312,7 +356,7 @@ class SurfaceDialog(QtWidgets.QDialog):
 # =========================================================================
 # main window
 # =========================================================================
-class MainWindow(QtWidgets.QMainWindow):
+class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
 
     def __init__(self):
         super().__init__()
@@ -333,7 +377,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.vr_key = None
         self.main_key = config.DEFAULT_MAIN_VIEW
         self.layout_mode = config.DEFAULT_LAYOUT
-        self.pool = QtCore.QThreadPool.globalInstance()
+        # Background jobs run on Python threads (not QThreadPool): pybind11 extensions
+        # (scipy.spatial, ...) crash in threads whose Python state was created by PySide.
+        # Computations on layers / meshes run one at a time on the serial executor so
+        # VTK filters, ARPACK and in-place label edits never race each other.
+        self.pool = ThreadPoolExecutor(max_workers=config.IO_THREADS, thread_name_prefix="nv-io")
+        self.serial_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nv-compute")
         self._jobs = set()
         self._busy = 0
         self._search_flag = None
@@ -344,6 +393,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._roi_gen = {}        # id(layer) -> generation of the pending rebuild
         self._roi_polys = {}      # id(layer) -> [(label, polydata)]
         self._surface_dialog = None
+        self._init_features()
 
         self._restore_luts()
         self._build_views()
@@ -351,6 +401,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._build_layer_dock()
         self._build_scene_dock()
         self._build_timecourse_dock()
+        self._build_draw_dock()
         self._build_menus()
         self._build_toolbar()
         self._build_statusbar()
@@ -404,12 +455,16 @@ class MainWindow(QtWidgets.QMainWindow):
                                   tip="Open volumes, surfaces or streamlines")
         self._act(m, "Load surface / tracts...", self._load_scene_file)
         self._act(m, "Load LUT...", self.load_lut_dialog, "Ctrl+L",
-                  tip="Load a colour table (FreeSurfer, Slicer, ITK-SNAP, CSV/TSV)")
+                  tip="Load a colour table (FreeSurfer, Slicer, ITK-SNAP, CSV/TSV, FSL XML)")
+        m.addSeparator()
+        self._menu_file_extra(m)
         m.addSeparator()
         self.act_shot = self._act(m, "Save screenshot...", self.screenshot, "Ctrl+Shift+S",
                                   tip=f"Save the main view as PNG (x{config.SCREENSHOT_SCALE})")
         m.addSeparator()
         self._act(m, "Quit", self.close, "Ctrl+Q")
+
+        self._menu_edit(mb)
 
         # ---------------------------------------------------------- View
         m = mb.addMenu("&View")
@@ -431,10 +486,13 @@ class MainWindow(QtWidgets.QMainWindow):
                                    checkable=True,
                                    tip="Hide slices, bounding box and cursor in the 3D view")
         self.act_clean.setIconText("Clean 3D")
+        self._menu_view_extra(m)
         m.addSeparator()
         sub = m.addMenu("Panels")
-        for dock in (self.files_dock, self.layer_dock, self.scene_dock, self.tc_dock):
+        for dock in (self.files_dock, self.layer_dock, self.scene_dock, self.draw_dock, self.tc_dock):
             sub.addAction(dock.toggleViewAction())
+
+        self._menu_features(mb)
 
         # ---------------------------------------------------------- Preferences
         m = mb.addMenu("&Preferences")
@@ -512,6 +570,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                     tip="Crosshair in 2D and cursor sphere in 3D")
         tb.addAction(self.act_cursor)
         tb.addAction(self.act_clean)
+        tb.addAction(self.act_draw)
         tb.addSeparator()
         a = self._act(None, "Reset", self.reset_views, tip="Reset all views (Ctrl+R)")
         tb.addAction(a)
@@ -669,6 +728,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.roi_panel.selectionChanged.connect(self._roi_selection_changed)
         self.roi_panel.surfacesToggled.connect(self._roi_surfaces_toggled)
         self.roi_panel.gotoLabel.connect(self._goto_label)
+        self.roi_panel.actionRequested.connect(self._roi_action)
         self.layer_tabs.addTab(self.roi_panel, "ROIs")
         split.addWidget(self.layer_tabs)
         split.setStretchFactor(0, 1)
@@ -843,8 +903,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def reset_prefs(self):
         luts_kept = list(self.prefs.lut_paths)
+        tpl_kept = list(self.prefs.template_paths)
         self.prefs = prefs_mod.reset()
         self.prefs.lut_paths = luts_kept
+        self.prefs.template_paths = tpl_kept
         self._save_prefs()
         for name, act in self.theme_actions.items():
             act.setChecked(name == self.prefs.theme)
@@ -1094,14 +1156,14 @@ class MainWindow(QtWidgets.QMainWindow):
     # =====================================================================
     # job runner
     # =====================================================================
-    def _run(self, fn, *args, done=None, failed=None, progress=None):
+    def _run(self, fn, *args, done=None, failed=None, progress=None, serial=False):
         w = FuncWorker(fn, *args)
         self._jobs.add(w)
         w.signals.done.connect(lambda res, w=w: self._job_done(w, res, done))
         w.signals.failed.connect(lambda msg, w=w: self._job_failed(w, msg, failed))
         w.signals.progress.connect(progress if progress else self._job_status)
         self._set_busy(+1)
-        self.pool.start(w)
+        (self.serial_pool if serial else self.pool).submit(w.run)
 
     def _job_status(self, msg):
         if isinstance(msg, tuple) and msg and msg[0] == "status":
@@ -1166,6 +1228,8 @@ class MainWindow(QtWidgets.QMainWindow):
             if layer.n_frames > 1:
                 self._show_timecourse()
             self.refresh(force=True)
+            if layer.pins:
+                self._pins_changed()
             self.statusBar().showMessage(f"Loaded {layer.path}", 5000)
         finally:
             QtCore.QTimer.singleShot(0, self._load_next_volume)
@@ -1222,6 +1286,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._populate_props()
         self._update_vr()
         self._update_readouts()
+        self._sync_blend_actions()
+        self._update_draw_panel()
+        if self._spectral_dialog is not None:
+            self._spectral_dialog.refresh_layer()
 
     def _layer_item_changed(self, item):
         row = self.layer_list.row(item)
@@ -1230,6 +1298,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         layer.visible = item.checkState() == QtCore.Qt.CheckState.Checked
         self.refresh(force=True)
+        if layer.pins:
+            self._pins_changed()
 
     def _move_layer(self, delta):
         if self.active is None:
@@ -1246,6 +1316,11 @@ class MainWindow(QtWidgets.QMainWindow):
         layer = self.active
         if layer is None:
             return
+        if layer.modified and layer in self.modified_layers():
+            ans = QtWidgets.QMessageBox.question(
+                self, config.APP_TITLE, f"{layer.name} has unsaved changes. Remove it anyway?")
+            if ans != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
         self.layers.remove(layer)
         self._remove_roi_item(layer)
         if self.vr_key is not None and self.vr_key[0] is layer:
@@ -1256,6 +1331,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_layer_list()
         self.refresh(force=True)
         self._update_vr()
+        self._pins_changed()
 
     def _set_props_enabled(self, flag):
         for wdg in (self.cmap_combo, self.lut_row, self.vmin_spin, self.vmax_spin, self.b_auto,
@@ -1324,7 +1400,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 layer.is_label = True
                 if layer.label_info is None:
                     self.roi_panel.set_layer(layer)
-                    self._run(index_labels, layer, done=self._labels_indexed)
+                    self._run(index_labels, layer, done=self._labels_indexed, serial=True)
             else:
                 self._remove_roi_item(layer)
                 layer.show_surfaces = False
@@ -1394,7 +1470,7 @@ class MainWindow(QtWidgets.QMainWindow):
         gen = self._roi_gen.get(id(layer), 0) + 1
         self._roi_gen[id(layer)] = gen
         self._run(build_roi_meshes, layer, labels, params,
-                  done=lambda res, L=layer, g=gen: self._roi_meshes_ready(L, g, res))
+                  done=lambda res, L=layer, g=gen: self._roi_meshes_ready(L, g, res), serial=True)
 
     def _roi_meshes_ready(self, layer, gen, res):
         if self._roi_gen.get(id(layer)) != gen or layer not in self.layers or not layer.show_surfaces:
@@ -1493,7 +1569,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 continue
             txt = f"{layer.name} [{ijk[0]} {ijk[1]} {ijk[2]}] = {val:.5g}"
             if layer.cmap == "lut":
-                txt += f" ({layer.lut.label_name(val)})"
+                txt += f" ({layer.lut.label_name(val)}{self.roi_readout(layer, val)})"
             parts.append(txt)
         self.status_label.setText("   |   ".join(parts))
         layer = self.active
@@ -1523,7 +1599,9 @@ class MainWindow(QtWidgets.QMainWindow):
             ax.set_xlim(0, max(len(ts) - 1, 1))
             ax.set_xlabel("Frame", color=t["plot_fg"], fontsize=8)
             ax.set_ylabel("Signal", color=t["plot_fg"], fontsize=8)
-        self.tc_fig.tight_layout(pad=0.6)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)     # hidden dock: no room for the labels
+            self.tc_fig.tight_layout(pad=0.6)
         self.tc_canvas.draw_idle()
 
     # =====================================================================
@@ -1714,8 +1792,18 @@ class MainWindow(QtWidgets.QMainWindow):
             self._error(traceback.format_exc())
 
     def closeEvent(self, event):
+        mod = self.modified_layers()
+        if mod:
+            ans = QtWidgets.QMessageBox.question(
+                self, config.APP_TITLE, "Unsaved changes in: " + ", ".join(L.name for L in mod)
+                + "\n\nQuit anyway? (File > Save layer as... keeps them)")
+            if ans != QtWidgets.QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
         self.stop_search()
         self._save_prefs()
+        for ex in (self.pool, self.serial_pool):
+            ex.shutdown(wait=False, cancel_futures=True)
         for p in self.panels.values():
             p.shutdown()
         super().closeEvent(event)

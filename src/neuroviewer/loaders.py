@@ -90,12 +90,24 @@ class Layer:
     show_surfaces: bool = False      # visible labels rendered as 3D surfaces
     sidecar_lut: str = ""            # LUT file found next to the volume
     label_info: dict = None          # {label: (voxels, lo, hi)} on the aligned grid
+    blend: str = "normal"            # 2D/3D slice blending: normal, checker, add, difference
+    editable: bool = False           # own int32 axis-aligned copy (labelops.make_editable)
+    modified: bool = False           # edited since load / last save
+    notes: dict = field(default_factory=dict)        # {label: annotation text}
+    pins: list = field(default_factory=list)         # [{"pos": (x, y, z), "text": str}]
+    history: list = field(default_factory=list, repr=False)   # undo records
+    redo: list = field(default_factory=list, repr=False)
+    area_cache: dict = field(default_factory=dict, repr=False)  # {(label, smoothing): mm2}
+    transform: object = None         # registration result that produced this layer
     inv_affine: np.ndarray = field(init=False, repr=False)
     aligned_cache: dict = field(default_factory=dict, repr=False)
     mesh_cache: dict = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
-        self.affine = np.asarray(self.affine, dtype=float)
+        self.set_affine(self.affine)
+
+    def set_affine(self, affine):
+        self.affine = np.asarray(affine, dtype=float)
         self.inv_affine = np.linalg.inv(self.affine)
 
     @property
@@ -139,7 +151,87 @@ class Layer:
         if self.cmap == "lut":
             n = len(self.label_info) if self.label_info else 0
             txt += f"\nLUT: {self.lut.name} | {n} labels in the volume"
+        if self.modified:
+            txt += "\nmodified (File > Save layer as... to keep the changes)"
         return txt
+
+
+def layer_from_array(name, data, affine, is_label=False, path="", like=None):
+    """A Layer built from an in-memory array (new label layer, registration or merge result)."""
+    layer = Layer(name=name, path=path or name, data=np.ascontiguousarray(data), affine=affine)
+    layer.is_label = bool(is_label)
+    if is_label:
+        layer.cmap = "lut"
+        layer.vmin = 0.0
+        layer.vmax = float(np.max(data)) if data.size else 1.0
+        layer.opacity = config.LABEL_OPACITY
+        if like is not None and like.cmap == "lut":
+            layer.lut_name = like.lut_name
+    else:
+        layer.vmin, layer.vmax = robust_range(layer)
+        layer.cmap = like.cmap if like is not None and like.cmap != "lut" else config.BASE_CMAP
+    layer.modified = True
+    return layer
+
+
+def save_layer(layer, path, lut_labels=None):
+    """Write the layer as NIfTI (.nii / .nii.gz) or MGH (.mgz); label maps also get a .tsv LUT."""
+    data = np.asarray(layer.data)
+    if layer.is_label or layer.cmap == "lut":
+        data = data.astype(np.int32) if np.abs(data).max(initial=0) < 2 ** 31 else data
+    low = path.lower()
+    if low.endswith((".mgz", ".mgh")):
+        if data.dtype == np.int64:
+            data = data.astype(np.int32)
+        img = nib.MGHImage(data, layer.affine)
+    else:
+        img = nib.Nifti1Image(data, layer.affine)
+        img.header.set_xyzt_units("mm", "sec")
+    nib.save(img, path)
+    extra = []
+    if layer.cmap == "lut":
+        labels = lut_labels if lut_labels is not None else np.unique(data[data != 0])
+        stem = path
+        for ext in (".nii.gz", ".nii", ".mgz", ".mgh"):
+            if low.endswith(ext):
+                stem = path[: -len(ext)]
+                break
+        extra.append(luts.write_tsv(layer.lut, labels, stem + ".tsv"))
+        if layer.notes or layer.pins:
+            import json  # noqa: PLC0415
+            with open(stem + "_annotations.json", "w", encoding="utf-8") as fh:
+                json.dump({"notes": {str(k): v for k, v in layer.notes.items()},
+                           "pins": [{"pos": [float(c) for c in p["pos"]], "text": p.get("text", "")}
+                                    for p in layer.pins]}, fh, indent=2)
+            extra.append(stem + "_annotations.json")
+    layer.path = path
+    layer.modified = False
+    print(f"[save] {path}" + (f" (+ {', '.join(os.path.basename(e) for e in extra)})" if extra else ""))
+    return [path] + extra
+
+
+def load_annotations(layer):
+    """Read <stem>_annotations.json next to a label map (notes and pins), if present."""
+    import json  # noqa: PLC0415
+    stem = layer.path
+    for ext in (".nii.gz", ".nii", ".mgz", ".mgh"):
+        if stem.lower().endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+    path = stem + "_annotations.json"
+    if not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        layer.notes = {int(k): str(v) for k, v in d.get("notes", {}).items()}
+        layer.pins = [{"pos": tuple(float(c) for c in p["pos"]), "text": str(p.get("text", ""))}
+                      for p in d.get("pins", [])]
+        print(f"[annotations] {len(layer.notes)} notes, {len(layer.pins)} pins from {path}")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"[annotations] could not read {path}: {exc}")
+        return False
 
 
 # =========================================================================
@@ -255,6 +347,8 @@ def load_volume_layer(path, as_overlay=False, report=None):
             layer.clear_below = True
         else:
             layer.cmap = config.BASE_CMAP
+    if layer.is_label:
+        load_annotations(layer)
     print(f"[load] {path} | shape {data.shape} | {data.dtype} | "
           f"{'label' if layer.is_label else 'intensity'} | {time.time() - t0:.1f} s")
     return layer

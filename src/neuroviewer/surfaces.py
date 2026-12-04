@@ -204,7 +204,96 @@ def label_centroid(arr, origin, spacing, label, bbox=None):
     return np.asarray(origin, dtype=float) + idx.mean(axis=0) * np.asarray(spacing, dtype=float)
 
 
-def colored_actor(pieces):
+def mesh_arrays(poly):
+    """(vertices (N, 3) float64, triangles (F, 3) int64) of a triangle vtkPolyData.
+
+    Pure reads for triangle meshes (the isosurfaces here), so it is safe while the
+    same polydata is on screen; other polygons go through a triangle filter on a copy.
+    """
+    v = vtk_to_numpy(poly.GetPoints().GetData()).astype(np.float64)
+    polys = poly.GetPolys()
+    offs = vtk_to_numpy(polys.GetOffsetsArray())
+    conn = vtk_to_numpy(polys.GetConnectivityArray())
+    if offs.size > 1 and np.all(np.diff(offs) == 3) and poly.GetNumberOfStrips() == 0:
+        return v, conn.astype(np.int64).reshape(-1, 3)
+    from vtkmodules.vtkFiltersCore import vtkTriangleFilter  # noqa: PLC0415
+    tmp = vtkPolyData()
+    tmp.DeepCopy(poly)
+    tri = vtkTriangleFilter()
+    tri.SetInputData(tmp)
+    tri.PassVertsOff()
+    tri.PassLinesOff()
+    tri.Update()
+    out = tri.GetOutput()
+    v = vtk_to_numpy(out.GetPoints().GetData()).astype(np.float64)
+    conn = vtk_to_numpy(out.GetPolys().GetConnectivityArray()).astype(np.int64)
+    return v, conn.reshape(-1, 3)
+
+
+def mesh_area(poly):
+    """Surface area (mm2) of a triangle mesh."""
+    if poly is None or poly.GetNumberOfPoints() == 0:
+        return 0.0
+    v, f = mesh_arrays(poly)
+    return float(0.5 * np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]),
+                                      axis=1).sum())
+
+
+def polydata_from_arrays(v, f):
+    from vtkmodules.util.numpy_support import numpy_to_vtkIdTypeArray  # noqa: PLC0415
+    from vtkmodules.vtkCommonCore import vtkPoints  # noqa: PLC0415
+    from vtkmodules.vtkCommonDataModel import vtkCellArray  # noqa: PLC0415
+    pts = vtkPoints()
+    pts.SetData(numpy_to_vtk(np.ascontiguousarray(v, dtype=np.float64), deep=True))
+    f = np.asarray(f, dtype=np.int64)
+    conn = np.c_[np.full(len(f), 3, np.int64), f].ravel()
+    cells = vtkCellArray()
+    cells.SetCells(len(f), numpy_to_vtkIdTypeArray(conn, deep=True))
+    poly = vtkPolyData()
+    poly.SetPoints(pts)
+    poly.SetPolys(cells)
+    return poly
+
+
+def decimate(poly, max_vertices):
+    """Quadric decimation down to about `max_vertices` (unchanged when already smaller)."""
+    n = poly.GetNumberOfPoints()
+    if max_vertices <= 0 or n <= max_vertices:
+        return poly
+    from vtkmodules.vtkFiltersCore import vtkQuadricDecimation  # noqa: PLC0415
+    tmp = vtkPolyData()
+    tmp.DeepCopy(poly)                       # never let a filter touch a cached / displayed mesh
+    dec = vtkQuadricDecimation()
+    dec.SetInputData(tmp)
+    dec.SetTargetReduction(float(np.clip(1.0 - max_vertices / n, 0.0, 0.98)))
+    dec.Update()
+    out = vtkPolyData()
+    out.DeepCopy(dec.GetOutput())
+    return out
+
+
+def scalar_actor(pieces, cmap="viridis", vmin=None, vmax=None):
+    """One actor from [(polydata, values (N,)), ...] coloured by a matplotlib colormap."""
+    import matplotlib  # noqa: PLC0415
+    vals_all = np.concatenate([np.asarray(v, float) for p, v in pieces if p is not None]) \
+        if pieces else np.zeros(0)
+    if vals_all.size == 0:
+        return None
+    lo = float(np.nanpercentile(vals_all, 2)) if vmin is None else float(vmin)
+    hi = float(np.nanpercentile(vals_all, 98)) if vmax is None else float(vmax)
+    hi = hi if hi > lo else lo + 1e-12
+    cm = matplotlib.colormaps[cmap]
+    out = []
+    for poly, vals in pieces:
+        if poly is None:
+            continue
+        t = np.clip((np.asarray(vals, float) - lo) / (hi - lo), 0, 1)
+        rgb = (np.asarray(cm(t))[:, :3] * 255).astype(np.uint8)
+        out.append((poly, rgb))
+    return colored_actor(out, per_point=True), (lo, hi)
+
+
+def colored_actor(pieces, per_point=False):
     """One actor from [(polydata, (r, g, b) 0-255), ...] with per-point colours."""
     app = vtkAppendPolyData()
     n = 0
@@ -213,7 +302,10 @@ def colored_actor(pieces):
             continue
         p = vtkPolyData()
         p.ShallowCopy(poly)
-        cols = np.tile(np.asarray(rgb, dtype=np.uint8), (p.GetNumberOfPoints(), 1))
+        if per_point:
+            cols = np.ascontiguousarray(np.asarray(rgb, dtype=np.uint8).reshape(-1, 3))
+        else:
+            cols = np.tile(np.asarray(rgb, dtype=np.uint8), (p.GetNumberOfPoints(), 1))
         arr = numpy_to_vtk(cols, deep=True)
         arr.SetName("rgb")
         p.GetPointData().SetScalars(arr)

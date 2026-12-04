@@ -11,6 +11,8 @@ QVTKRenderWindowInteractor.
   right drag, wheel ......... zoom
   Up/PageUp, Down/PageDown .. next / previous slice
   r ......................... fit the slice to the panel
+  draw mode (Edit > Draw) ... left = the drawing tool, Ctrl + left = cursor,
+                              Enter closes a polygon, Esc cancels it
 
 3D panel: trackball camera.
   left drag rotate, middle pan, right/wheel zoom
@@ -29,9 +31,12 @@ import vtkmodules.vtkRenderingOpenGL2  # noqa: E402,F401  (OpenGL backend)
 import vtkmodules.vtkRenderingFreeType  # noqa: E402,F401  (text rendering)
 from vtkmodules.vtkInteractionStyle import (vtkInteractorStyleImage,  # noqa: E402
                                             vtkInteractorStyleTrackballCamera)
-from vtkmodules.vtkFiltersSources import vtkOutlineSource, vtkSphereSource  # noqa: E402
-from vtkmodules.vtkRenderingCore import (vtkActor, vtkCellPicker,  # noqa: E402
-                                         vtkPolyDataMapper, vtkProp,
+from vtkmodules.vtkFiltersSources import (vtkOutlineSource, vtkRegularPolygonSource,  # noqa: E402
+                                          vtkSphereSource)
+from vtkmodules.vtkCommonCore import vtkPoints  # noqa: E402
+from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData  # noqa: E402
+from vtkmodules.vtkRenderingCore import (vtkActor, vtkBillboardTextActor3D,  # noqa: E402
+                                         vtkCellPicker, vtkPolyDataMapper, vtkProp,
                                          vtkWindowToImageFilter)
 from vtkmodules.vtkIOImage import vtkPNGWriter  # noqa: E402
 import vedo  # noqa: E402
@@ -98,6 +103,7 @@ class SliceStyle(vtkInteractorStyleImage):
         super().__init__()
         self.panel = None
         self._dragging = False
+        self._drawing = False
         self.SetInteractionModeToImage2D()
         self.AddObserver("LeftButtonPressEvent", self._left_down)
         self.AddObserver("LeftButtonReleaseEvent", self._left_up)
@@ -105,28 +111,52 @@ class SliceStyle(vtkInteractorStyleImage):
         self.AddObserver("KeyPressEvent", self._key)
         self.AddObserver("CharEvent", self._char)
 
+    def _ctl(self):
+        return self.panel.controller
+
     def _left_down(self, obj, event):
         iren = self.GetInteractor()
         if iren.GetShiftKey():
             self.OnLeftButtonDown()
             return
+        ctl = self._ctl()
+        if getattr(ctl, "draw_active", lambda: False)() and not iren.GetControlKey():
+            self._drawing = True
+            kind = "double" if iren.GetRepeatCount() > 0 else "press"
+            ctl.draw_event(self.panel, kind, *iren.GetEventPosition())
+            return
         self._dragging = True
         self.panel.pick_at(*iren.GetEventPosition())
 
     def _left_up(self, obj, event):
+        if self._drawing:
+            self._drawing = False
+            self._ctl().draw_event(self.panel, "release", *self.GetInteractor().GetEventPosition())
+            return
         if self._dragging:
             self._dragging = False
             return
         self.OnLeftButtonUp()
 
     def _move(self, obj, event):
-        if self._dragging:
-            self.panel.pick_at(*self.GetInteractor().GetEventPosition())
+        pos = self.GetInteractor().GetEventPosition()
+        if self._drawing:
+            self._ctl().draw_event(self.panel, "move", *pos)
             return
+        if self._dragging:
+            self.panel.pick_at(*pos)
+            return
+        ctl = self._ctl()
+        if getattr(ctl, "draw_active", lambda: False)():
+            ctl.draw_event(self.panel, "hover", *pos)
         self.OnMouseMove()
 
     def _key(self, obj, event):
         sym = self.GetInteractor().GetKeySym()
+        ctl = self._ctl()
+        if sym in ("Escape", "Return", "KP_Enter") and hasattr(ctl, "draw_key"):
+            ctl.draw_key(self.panel, sym)
+            return
         if sym in ("Up", "Prior", "Right"):
             self.panel.controller.step_slice(self.panel.axis, +1)
         elif sym in ("Down", "Next", "Left"):
@@ -235,6 +265,73 @@ class ViewPanel(QtWidgets.QFrame):
             print(f"[shutdown] {self.key}: {exc}")
 
 
+class PinActors:
+    """Text labels (billboards) for annotation pins in one renderer."""
+
+    def __init__(self, renderer, with_spheres=False):
+        self.renderer = renderer
+        self.with_spheres = with_spheres
+        self.items = []
+
+    def set(self, pins):
+        for txt, sph in self.items:
+            self.renderer.RemoveViewProp(txt)
+            if sph is not None:
+                self.renderer.RemoveViewProp(sph)
+        self.items = []
+        for p in pins:
+            t = vtkBillboardTextActor3D()
+            t.SetInput("+ " + (p.get("text") or "pin"))
+            t.SetPosition(*[float(c) for c in p["pos"]])
+            prop = t.GetTextProperty()
+            prop.SetFontSize(config.PIN_TEXT_SIZE)
+            prop.SetColor(*config.PIN_COLOR)
+            prop.SetBold(True)
+            prop.ShadowOn()
+            prop.SetVerticalJustificationToCentered()
+            t.PickableOff()
+            self.renderer.AddViewProp(t)
+            sph = None
+            if self.with_spheres:
+                src = vtkSphereSource()
+                src.SetRadius(config.CURSOR_SPHERE_RADIUS * 0.8)
+                src.SetCenter(*[float(c) for c in p["pos"]])
+                m = vtkPolyDataMapper()
+                m.SetInputConnection(src.GetOutputPort())
+                sph = vtkActor()
+                sph.SetMapper(m)
+                sph.GetProperty().SetColor(*config.PIN_COLOR)
+                sph.PickableOff()
+                self.renderer.AddViewProp(sph)
+                sph._src = src
+            self.items.append((t, sph))
+
+    def update_visibility(self, pins, axis=None, slice_pos=None, half=0.5):
+        for (t, sph), p in zip(self.items, pins):
+            vis = True
+            if axis is not None:
+                vis = abs(float(p["pos"][axis]) - float(slice_pos)) <= half
+            t.SetVisibility(vis)
+            if sph is not None:
+                sph.SetVisibility(vis)
+
+
+def _line_actor(color, width):
+    pts = vtkPoints()
+    poly = vtkPolyData()
+    poly.SetPoints(pts)
+    poly.SetLines(vtkCellArray())
+    m = vtkPolyDataMapper()
+    m.SetInputData(poly)
+    act = vtkActor()
+    act.SetMapper(m)
+    act.GetProperty().SetColor(*color)
+    act.GetProperty().SetLineWidth(width)
+    act.PickableOff()
+    act.SetVisibility(False)
+    return act, poly
+
+
 class Slice2DPanel(ViewPanel):
 
     def __init__(self, axis, controller, parent):
@@ -263,7 +360,75 @@ class Slice2DPanel(ViewPanel):
         for t in list(self.orient.values()) + [self.info]:
             self.renderer.AddViewProp(t)
         self._update_orientation_labels()
+        # drawing aids: brush circle and polygon / line sketch
+        self.brush_src = vtkRegularPolygonSource()
+        self.brush_src.SetNumberOfSides(48)
+        self.brush_src.GeneratePolygonOff()
+        self.brush_src.SetNormal(*self.normal)
+        bm = vtkPolyDataMapper()
+        bm.SetInputConnection(self.brush_src.GetOutputPort())
+        self.brush_actor = vtkActor()
+        self.brush_actor.SetMapper(bm)
+        self.brush_actor.GetProperty().SetColor(*config.BRUSH_COLOR)
+        self.brush_actor.GetProperty().SetLineWidth(1.5)
+        self.brush_actor.PickableOff()
+        self.brush_actor.SetVisibility(False)
+        self.renderer.AddActor(self.brush_actor)
+        self.sketch_actor, self.sketch_poly = _line_actor(config.SKETCH_COLOR, 2.0)
+        self.renderer.AddActor(self.sketch_actor)
+        self.pins = PinActors(self.renderer)
         self._apply_overlays()
+
+    # ------------------------------------------------------------ drawing aids
+    def world_at(self, x, y):
+        """World point under display (x, y) on the current slice (None without a scene)."""
+        if self.grid is None:
+            return None
+        ren = self.renderer
+        ren.SetDisplayPoint(float(x), float(y), 0.0)
+        ren.DisplayToWorld()
+        w = ren.GetWorldPoint()
+        if w[3] == 0:
+            return None
+        p = np.array(w[:3], dtype=float) / w[3]
+        p[self.axis] = self.controller.cursor[self.axis]
+        return p
+
+    def _lift(self, p):
+        q = np.array(p, dtype=float)
+        if self.grid is not None:
+            q[self.axis] += self.sign * 0.6 * float(self.grid.spacing[self.axis])
+        return q
+
+    def show_brush(self, center, radius):
+        self.brush_src.SetCenter(*self._lift(center))
+        self.brush_src.SetRadius(float(radius))
+        self.brush_src.Modified()
+        self.brush_actor.SetVisibility(True)
+
+    def hide_brush(self):
+        if self.brush_actor.GetVisibility():
+            self.brush_actor.SetVisibility(False)
+
+    def set_sketch(self, points, closed=False):
+        pts = vtkPoints()
+        for p in points:
+            pts.InsertNextPoint(*self._lift(p))
+        n = len(points)
+        cells = vtkCellArray()
+        if n >= 2:
+            ids = list(range(n)) + ([0] if closed else [])
+            cells.InsertNextCell(len(ids))
+            for i in ids:
+                cells.InsertCellPoint(i)
+        self.sketch_poly.SetPoints(pts)
+        self.sketch_poly.SetLines(cells)
+        self.sketch_poly.Modified()
+        self.sketch_actor.SetVisibility(n >= 1)
+
+    def clear_sketch(self):
+        self.set_sketch([])
+        self.sketch_actor.SetVisibility(False)
 
     def apply_prefs(self, prefs):
         self.interp = prefs.interp_2d
@@ -346,6 +511,9 @@ class Slice2DPanel(ViewPanel):
         offset = self.sign * 0.5 * float(self.grid.spacing[self.axis])
         self.crosshair.update(cursor, self.grid, self.axis, offset)
         self.info.SetInput(f"{self.title} {int(idx[self.axis]) + 1}/{int(self.grid.dims[self.axis])}")
+        pins = getattr(self.controller, "current_pins", lambda: [])()
+        self.pins.update_visibility(pins, self.axis, cursor[self.axis],
+                                    0.5 * float(self.grid.spacing[self.axis]))
 
     def set_crosshair_visible(self, flag):
         self.show_cross = bool(flag)
@@ -396,6 +564,7 @@ class View3DPanel(ViewPanel):
         self.info = slicing.text_actor(size=config.TEXT_SIZE - 2, color=themes.text_3d())
         slicing.place_text(self.info, 0.015, 0.015, "left", "bottom")
         self.renderer.AddViewProp(self.info)
+        self.pins = PinActors(self.renderer, with_spheres=True)
 
     def apply_prefs(self, prefs):
         self.slices_visible = prefs.slices_3d

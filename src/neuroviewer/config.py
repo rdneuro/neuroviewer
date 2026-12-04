@@ -129,6 +129,57 @@ O3D_ORIENT_K = 15
 O3D_DENSITY_QUANTILE = 0.02
 RANDOM_SEED = 42
 
+# ----------------------------------------------------------------- drawing and label editing
+UNDO_LEVELS = 30               # undo steps kept per layer
+UNDO_MAX_MB = 600              # memory cap of the undo history per layer
+DRAW_LAYER_OPACITY = 0.6       # opacity of a new (empty) label layer
+BRUSH_RADIUS_MM = 2.0          # default brush radius
+BRUSH_MAX_MM = 30.0
+SPLIT_MIN_CONTACT = 20         # neighbour split: contact voxels needed to count a neighbour
+SPLIT_NEIGHBOUR_MARGIN = 2     # voxels around the ROI searched for neighbours
+LH_CORTEX_LABELS = [3] + list(range(1000, 1036)) + list(range(11100, 11176))
+RH_CORTEX_LABELS = [42] + list(range(2000, 2036)) + list(range(12100, 12176))
+PIN_COLOR = (1.0, 0.85, 0.2)
+BRUSH_COLOR = (0.35, 0.95, 0.55)
+SKETCH_COLOR = (0.35, 0.85, 1.0)
+PIN_TEXT_SIZE = 13
+CHECKER_TILE_MM = 12.0         # tile size of the checkerboard blend
+IO_THREADS = 4                 # threads for file loading and search (computations use one)
+REINDEX_DELAY_MS = 350         # labels are re-indexed this long after the last edit
+METRICS_NOTE_ROIS = 80         # print a note when metrics are asked for more ROIs
+
+# ----------------------------------------------------------------- SLIC supervoxels
+SLIC_N_SEGMENTS = 400
+SLIC_COMPACTNESS = 0.1         # intensities are normalised to [0, 1] inside the mask
+SLIC_SIGMA = 0.5               # Gaussian pre-smoothing (mm)
+
+# ----------------------------------------------------------------- spectral descriptors
+SPECTRAL_ENGINE = "auto"       # "auto" (SpectralBrain if installed), "spectralbrain" or "native"
+SPECTRAL_K = 100               # eigenpairs per ROI
+SPECTRAL_N_SCALES = 16         # time (HKS, Dirac) or energy (WKS) scales, shared by the ROIs
+SPECTRAL_MAX_VERTICES = 6000   # ROI surfaces are decimated to about this size first
+SPECTRAL_SCALE_INVARIANT = False   # HKS/Dirac columns divided by their mean over the vertices
+SPECTRAL_CMAP = "viridis"
+
+# ----------------------------------------------------------------- registration (ANTs)
+REG_BACKEND = "auto"           # "auto", "antspy" (pip install antspyx) or "cli" (ANTs on PATH)
+REG_WORK_DIR = ""              # empty -> ~/.cache/neuroviewer/registration
+REG_DEFAULT_TRANSFORM = "SyN (fast)"
+REG_SYN_FINE_ITERATIONS = (100, 70, 50, 20)
+# (TemplateFlow id, desc, resolution mm, label); downloaded on first use
+REG_TEMPLATEFLOW = (("MNI152NLin2009cAsym", None, 1, "MNI152NLin2009cAsym 1 mm"),
+                    ("MNI152NLin2009cAsym", "brain", 1, "MNI152NLin2009cAsym 1 mm, brain"),
+                    ("MNI152NLin6Asym", None, 1, "MNI152NLin6Asym 1 mm (FSL MNI152)"),
+                    ("MNI152NLin2009cSym", None, 1, "MNI152NLin2009cSym 1 mm"),
+                    ("OASIS30ANTs", None, 1, "OASIS30ANTs 1 mm"))
+REG_ATLAS_SPACE = "MNI152NLin2009cAsym"    # space of the TemplateFlow atlases
+REG_SCHAEFER_PARCELS = (100, 200, 300, 400, 500, 600, 800, 1000)
+REG_EXTRA_TEMPLATES = ()       # your own template files (paths)
+# your own atlases: ({"name": ..., "path": atlas.nii.gz, "lut": lut.txt, "template": T1.nii.gz}, ...)
+REG_EXTRA_ATLASES = ()
+REPARCEL_ATLAS_OFFSET = 10000  # "atlas IDs" numbering: shift when IDs collide with kept labels
+MERGE_CT_THRESHOLD = 300.0     # "CT bone on MR" merge: HU threshold of bone
+
 # ----------------------------------------------------------------- docks
 TIMECOURSE_HEIGHT = 170
 FILES_DOCK_WIDTH = 330

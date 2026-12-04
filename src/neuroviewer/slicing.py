@@ -288,8 +288,25 @@ def colorize(layer, vals):
     return rgb, alpha
 
 
+BLEND_MODES = ("normal", "checker", "add", "difference")
+
+
+def checker_mask(grid, axis, tile_mm=None):
+    """Checkerboard of tile_mm squares on plane `axis` (True = this layer is shown)."""
+    tile = float(tile_mm or config.CHECKER_TILE_MM)
+    a, b = inplane_axes(axis)
+    u = np.floor(np.arange(int(grid.dims[a])) * grid.spacing[a] / tile).astype(int)
+    v = np.floor(np.arange(int(grid.dims[b])) * grid.spacing[b] / tile).astype(int)
+    return ((u[:, None] + v[None, :]) % 2) == 0
+
+
 def composite(layers, grid, axis, k):
-    """Alpha-blend the visible layers (bottom to top) on one plane -> uint8 RGB."""
+    """Blend the visible layers (bottom to top) on one plane -> uint8 RGB.
+
+    Each layer is drawn with its blend mode: normal (alpha), checker (only on
+    alternate tiles, to judge an alignment), add (light adds up) or difference
+    (|top - below|, aligned edges cancel out).
+    """
     a, b = inplane_axes(axis)
     rgb = np.zeros((int(grid.dims[a]), int(grid.dims[b]), 3), dtype=np.float32)
     for layer in layers:
@@ -297,8 +314,16 @@ def composite(layers, grid, axis, k):
             continue
         vals = sample_plane(layer, grid, axis, k)
         col, alpha = colorize(layer, vals)
+        mode = getattr(layer, "blend", "normal")
+        if mode == "checker":
+            alpha = alpha * checker_mask(grid, axis)
         alpha = alpha[..., None]
-        rgb = rgb * (1.0 - alpha) + col * alpha
+        if mode == "add":
+            rgb = np.clip(rgb + col * alpha, 0.0, 1.0)
+        elif mode == "difference":
+            rgb = rgb * (1.0 - alpha) + np.abs(rgb - col) * alpha
+        else:
+            rgb = rgb * (1.0 - alpha) + col * alpha
     return np.clip(rgb * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
 

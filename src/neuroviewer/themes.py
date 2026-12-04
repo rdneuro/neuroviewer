@@ -102,4 +102,7 @@ def _indicator_qss(t, name):
             f" border-radius: 2px; background: {t['box_bg']}; }}"
             f"{sel.replace('::indicator', '::indicator:hover')} {{ border-color: {t['box_hover']}; }}"
             f"{sel.replace('::indicator', '::indicator:checked')} {{ image: url({check}); }}"
-            f"{sel.replace('::indicator', '::indicator:disabled')} {{ border-color: {t['plot_spine']}; }}")
+            f"{sel.replace('::indicator', '::indicator:disabled')} {{ border-color: {t['plot_spine']}; }}"
+            # checked tool buttons (Draw tools, Cursor, Clean 3D, Draw) must look pressed
+            f"QToolButton:checked {{ background: rgb{tuple(t['highlight'])}; color: rgb{tuple(t['highlight_text'])};"
+            f" border: 1px solid {t['box_border']}; border-radius: 3px; }}")
