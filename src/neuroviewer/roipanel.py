@@ -194,7 +194,7 @@ class RoiPanel(QtWidgets.QWidget):
                     vol = self.volume_of(layer, lab)
                     it.setText(2, f"{vol:,.0f}")
                     it.setData(2, _ROLE, float(vol))
-                it.setTextAlignment(2, int(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter))
+                it.setTextAlignment(2, QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
                 self.tree.addTopLevelItem(it)
                 self._items[lab] = it
             # check box + swatch + ID: the style sheet indicator is wider than Qt's size hint

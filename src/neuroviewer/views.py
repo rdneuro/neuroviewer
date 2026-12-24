@@ -62,7 +62,7 @@ def set_visible(obj, flag):
 
 
 def set_color(obj, rgb):
-    if hasattr(obj, "c") and callable(getattr(obj, "c")):
+    if hasattr(obj, "c") and callable(obj.c):
         obj.c(tuple(rgb))
         return
     prop = _prop_of(obj)
@@ -73,7 +73,7 @@ def set_color(obj, rgb):
 
 
 def set_opacity(obj, value):
-    if hasattr(obj, "alpha") and callable(getattr(obj, "alpha")):
+    if hasattr(obj, "alpha") and callable(obj.alpha):
         obj.alpha(float(value))
         return
     _prop_of(obj).GetProperty().SetOpacity(float(value))
@@ -357,6 +357,8 @@ class Slice2DPanel(ViewPanel):
         slicing.place_text(self.orient["bottom"], 0.5, 0.015, "center", "bottom")
         self.info = slicing.text_actor(size=config.TEXT_SIZE - 2)
         slicing.place_text(self.info, 0.015, 0.015, "left", "bottom")
+        self._slice_number = ""
+        self.renderer.AddObserver("StartEvent", self._write_info)
         for t in list(self.orient.values()) + [self.info]:
             self.renderer.AddViewProp(t)
         self._update_orientation_labels()
@@ -510,7 +512,8 @@ class Slice2DPanel(ViewPanel):
             return
         offset = self.sign * 0.5 * float(self.grid.spacing[self.axis])
         self.crosshair.update(cursor, self.grid, self.axis, offset)
-        self.info.SetInput(f"{self.title} {int(idx[self.axis]) + 1}/{int(self.grid.dims[self.axis])}")
+        self._slice_number = f"{int(idx[self.axis]) + 1}/{int(self.grid.dims[self.axis])}"
+        self._write_info()
         pins = getattr(self.controller, "current_pins", lambda: [])()
         self.pins.update_visibility(pins, self.axis, cursor[self.axis],
                                     0.5 * float(self.grid.spacing[self.axis]))
@@ -518,6 +521,13 @@ class Slice2DPanel(ViewPanel):
     def set_crosshair_visible(self, flag):
         self.show_cross = bool(flag)
         self.crosshair.set_visible(self.show_cross and self.grid is not None)
+
+    def _write_info(self, *_):
+        """Slice number; without the view name in narrow panels, where it ran into the bottom letter."""
+        wide = self.render_window.GetSize()[0] >= 22 * config.TEXT_SIZE
+        text = "" if self.grid is None else (f"{self.title} " if wide else "") + self._slice_number
+        if text != self.info.GetInput():
+            self.info.SetInput(text)
 
 
 class Crosshair2D(slicing.Crosshair):

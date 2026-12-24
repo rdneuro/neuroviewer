@@ -74,3 +74,25 @@ def test_reparcellate_freesurfer_numbering(scene):
     assert "anterior" in new.lut.label_name(1002) or "anterior" in new.lut.label_name(1001)
     cortex_before = np.isin(L.data, [3, 42]).sum()
     assert np.isin(new.data, [1001, 1002, 2001, 2002]).sum() == cortex_before
+
+
+def test_apply_a_registration_forward_and_back(tmp_path):
+    """The path taken by Image > Register and Image > Apply a registration, with file-like layer names."""
+    from neuroviewer import features
+    aff = np.eye(4)
+    subj, r = _head((0, 0, 0))
+    tpl, rt = _head((3.0, -2.0, 1.5))
+    nib.save(nib.Nifti1Image(tpl, aff), str(tmp_path / "template.nii.gz"))
+    moving = loaders.layer_from_array("sub-01/T1.nii.gz", subj, aff)
+    labels = loaders.layer_from_array("sub-01/aseg.nii.gz", (r < 0.8).astype(np.int32) * 17, aff, is_label=True)
+    out = features._register_job(dict(
+        moving=moving, to_template=True, kind="Rigid", inverse=False, along=[labels], show_fixed=True,
+        template=registration.Template("t", "file", path=str(tmp_path / "template.nii.gz")), fixed_layer=None))
+    there = out["layers"][1]
+
+    def dice(a, b):
+        return 2 * (a & b).sum() / (a.sum() + b.sum())
+
+    assert dice(there.data == 17, rt < 0.8) > 0.95 > dice(r < 0.8, rt < 0.8)
+    back = features._apply_reg_job(dict(reg=out["res"], layer=there, inverse=True))
+    assert dice(back.data == 17, r < 0.8) > 0.95

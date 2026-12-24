@@ -13,11 +13,19 @@ PySide6 interface, vedo/VTK rendering, nibabel reading. Native desktop app, no b
   <a href="https://pypi.org/project/neuroviewer/"><img src="https://img.shields.io/pypi/v/neuroviewer.svg" alt="PyPI"></a>
   <a href="https://pypi.org/project/neuroviewer/"><img src="https://img.shields.io/pypi/pyversions/neuroviewer.svg" alt="Python versions"></a>
   <a href="https://github.com/rdneuro/neuroviewer/actions/workflows/tests.yml"><img src="https://github.com/rdneuro/neuroviewer/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
+  <a href="https://github.com/rdneuro/neuroviewer/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
 </p>
 
-<p align="center"><img src="docs/screenshot.png" width="900" alt="Neuroviewer"></p>
--->
+<p align="center"><img src="https://raw.githubusercontent.com/rdneuro/neuroviewer/main/docs/demo.gif" width="860" alt="Slices of a FreeSurfer parcellation, deep nuclei as 3D surfaces, hippocampi split into anterior and posterior, and their heat kernel signature"></p>
+
+<p align="center"><sub>
+MNI152 template (an average of 152 people) processed with FreeSurfer: slices and labels, the deep nuclei as surfaces,
+the hippocampi split along their long axis, and their heat kernel signature.
+Recorded with the real window by <a href="https://github.com/rdneuro/neuroviewer/blob/main/docs/make_demo.py">docs/make_demo.py</a>.
+</sub></p>
+
+Open a T1 and its `aparc+aseg`, choose the structures to see, correct or split them, measure them, register them to a
+template and save the result on the grid of the original file.
 
 ## Install
 
@@ -91,6 +99,8 @@ Preferences are remembered per user (QSettings) and survive upgrades;
 
 ### ROIs: choose which labels are shown
 
+<p align="center"><img src="https://raw.githubusercontent.com/rdneuro/neuroviewer/main/docs/screenshot.png" width="860" alt="The ROIs tab with the deep nuclei shown as surfaces"></p>
+
 The **ROIs** tab lists the labels present in the active label map. Whatever
 is unchecked disappears from the 2D views, the 3D slices, the volume
 rendering and the ROI surfaces.
@@ -140,7 +150,11 @@ the display grid. The tool acts with the **left button** in the 2D views;
 
 Any existing label map (aseg, aparc+aseg, hippocampal subfields, ...) can be
 edited the same way: the first edit makes an editable copy; the file on disk
-changes only when you save.
+changes only when you save. The saved file keeps the voxel grid, the
+orientation and the repetition time of the original, so it overlays it voxel by
+voxel in any other program. Oblique label maps are edited on a straight copy:
+when saved, the voxels you did not touch come back exactly as they were, and
+the borders of what you drew are placed to the nearest voxel.
 
 ### Split and merge ROIs
 
@@ -157,7 +171,8 @@ From the right-click menu of the ROIs tab (or the Labels menu):
   ventricle and the white matter is divided into the parts facing each of
   them. The dialog lists the neighbours with their contact size.
 - **By a line**: draw it in a 2D view (Cut line tool).
-- **Merge**: two or more ROIs become one (value and name chosen in the dialog).
+- **Merge**: two or more ROIs become one (value and name chosen in the dialog;
+  a value that belongs to another ROI is refused).
 
 New parts get free label values, names derived from the parent (*Left-Hippocampus
 ant*) and shades of its colour, in a LUT copy of their own.
@@ -191,8 +206,10 @@ and replaces a region with its parcels:
 - region: **cortex** (FreeSurfer cortical labels, default), all labels, or
   the ROIs shown in the ROIs tab; voxels the atlas does not cover take the
   nearest parcel;
-- numbering: **FreeSurfer-like** (left parcels 1001.., right 2001.., by the
-  original hemisphere labels or the midline) or the atlas IDs;
+- numbering: **FreeSurfer-like** (left parcels 1001.., right 2001..) or the
+  atlas IDs. The number of a parcel is its position in the whole atlas, so
+  1002 is the same parcel in every subject, also when another parcel is
+  missing in one of them; parcels do not cross to the other hemisphere;
 - the other labels (aseg subcortical structures) are kept, so
   `aparc+aseg` + Schaefer-200 gives a Schaefer-200 + aseg volume in one step.
 
@@ -268,8 +285,8 @@ A LUT next to a volume with the same stem is used automatically
 ### Formats
 
 - Volumes: `.nii`, `.nii.gz`, `.mgz`, `.mgh`, Analyze `.img/.hdr`, MINC `.mnc`, PAR/REC.
-- Surfaces: FreeSurfer `lh.pial`, `rh.white`, ... (shifted to scanner RAS with
-  `c_ras`) and GIfTI `.surf.gii`.
+- Surfaces: FreeSurfer `lh.pial`, `rh.white`, ... (taken to scanner RAS with the
+  geometry stored in the file) and GIfTI `.surf.gii`.
 - Streamlines: `.trk`, `.tck` (direction-coloured, subsampled to
   `TRACT_MAX_STREAMLINES`).
 
@@ -299,8 +316,8 @@ neuroviewer --config-path    # shows where it is (%APPDATA%\neuroviewer on Windo
 It is plain Python with the same names (radiological convention, colours,
 layout, label hints, LUT sidecar suffixes, surface smoothing, point-cloud
 size, Open3D parameters, screenshot scale, ...). Choices made in the
-Preferences menu override these defaults. Keep only the lines you change. Set `NEUROVIEWER_CONFIG` to use another
-file. An existing file is never overwritten unless you pass `--force`.
+Preferences menu override these defaults. Keep only the lines you change. Set
+`NEUROVIEWER_CONFIG` to use another file. An existing file is never overwritten unless you pass `--force`.
 
 ## Tools (extension point)
 
@@ -346,10 +363,19 @@ pip install -e ".[dev]"
 pytest
 ```
 
-See [RELEASING.md](RELEASING.md) for the PyPI and AppImage release steps.
+The tests compare results with known answers (areas and volumes of drawn
+shapes, saved files against the originals, registrations against the shift that
+was applied) and drive the real window with mouse events. Without a display the
+window tests are skipped; to run them on a server:
+
+```bash
+xvfb-run -a -s "-screen 0 1600x1000x24 +extension GLX" pytest
+```
+
+See [RELEASING.md](https://github.com/rdneuro/neuroviewer/blob/main/RELEASING.md) for the PyPI and AppImage release steps.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Neuroviewer depends on PySide6 (LGPLv3), VTK
+MIT. See [LICENSE](https://github.com/rdneuro/neuroviewer/blob/main/LICENSE). Neuroviewer depends on PySide6 (LGPLv3), VTK
 (BSD), vedo (MIT), nibabel (MIT) and matplotlib (PSF-based); the AppImage
 redistributes them under their own licenses.

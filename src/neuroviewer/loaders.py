@@ -4,8 +4,9 @@ loaders.py - file discovery and loading for Neuroviewer.
 Everything returned here lives in world coordinates (scanner RAS, mm):
   * volumes are reoriented to the closest canonical (RAS+) voxel order and
     keep their full affine (FreeSurfer .mgz conformed volumes are LIA on disk);
-  * FreeSurfer surfaces are shifted from tkregister space to scanner RAS with
-    the c_ras stored in their header;
+    save_layer writes them back in the voxel order of the original file;
+  * FreeSurfer surfaces are taken from tkregister space to scanner RAS with
+    the volume geometry stored in their header;
   * streamlines (.trk/.tck) are read in RASmm by nibabel.
 """
 from __future__ import annotations
@@ -17,7 +18,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import nibabel as nib
-from nibabel.orientations import apply_orientation, inv_ornt_aff, io_orientation
+from nibabel.orientations import apply_orientation, inv_ornt_aff, io_orientation, ornt_transform
 
 from . import config
 from . import luts
@@ -99,6 +100,9 @@ class Layer:
     redo: list = field(default_factory=list, repr=False)
     area_cache: dict = field(default_factory=dict, repr=False)  # {(label, smoothing): mm2}
     transform: object = None         # registration result that produced this layer
+    disk_ornt: np.ndarray = None     # voxel order of the file (nibabel orientation), for saving
+    source: tuple = None             # (data, affine, resampled copy) of an oblique map being edited
+    frame_time: float = 0.0          # time between frames in seconds (4D files, 0 = unknown)
     inv_affine: np.ndarray = field(init=False, repr=False)
     aligned_cache: dict = field(default_factory=dict, repr=False)
     mesh_cache: dict = field(default_factory=dict, repr=False)
@@ -174,19 +178,54 @@ def layer_from_array(name, data, affine, is_label=False, path="", like=None):
     return layer
 
 
+def on_source_grid(layer):
+    """(data, affine) of an edited oblique map on its own voxel grid.
+
+    Editing works on an axis-aligned copy. Only the voxels whose copy was edited
+    change; the others keep their original value, so nothing is resampled twice.
+    """
+    data, affine, before = layer.source
+    m = layer.inv_affine @ affine
+    ijk = np.indices(data.shape).reshape(3, -1)
+    idx = np.rint(m[:3, :3] @ ijk + m[:3, 3:]).astype(np.int64)
+    idx = tuple(np.clip(i, 0, n - 1) for i, n in zip(idx, layer.data.shape))
+    now = layer.data[idx].reshape(data.shape)
+    return np.where(now != before[idx].reshape(data.shape), now, data), affine
+
+
+def _mgh_dtype(data):
+    """MGH stores uint8, int16, int32 and float32."""
+    if data.dtype in (np.uint8, np.int16, np.int32, np.float32):
+        return data
+    if np.issubdtype(data.dtype, np.integer) and np.abs(data.astype(np.float64)).max(initial=0) < 2 ** 31:
+        return data.astype(np.int32)
+    return data.astype(np.float32)
+
+
 def save_layer(layer, path, lut_labels=None):
-    """Write the layer as NIfTI (.nii / .nii.gz) or MGH (.mgz); label maps also get a .tsv LUT."""
-    data = np.asarray(layer.data)
+    """Write the layer as NIfTI (.nii / .nii.gz) or MGH (.mgz); label maps also get a .tsv LUT.
+
+    A layer read from a file, or drawn on one, is written on the voxel grid of that file.
+    """
+    data, affine = (np.asarray(layer.data), layer.affine) if layer.source is None else on_source_grid(layer)
     if layer.is_label or layer.cmap == "lut":
+        if not np.issubdtype(data.dtype, np.integer):
+            data = np.rint(np.nan_to_num(data))
         data = data.astype(np.int32) if np.abs(data).max(initial=0) < 2 ** 31 else data
+    if layer.disk_ornt is not None:
+        back = ornt_transform(_RAS_ORNT, layer.disk_ornt)
+        affine = affine @ inv_ornt_aff(back, data.shape[:3])
+        data = np.ascontiguousarray(apply_orientation(data, back))
     low = path.lower()
     if low.endswith((".mgz", ".mgh")):
-        if data.dtype == np.int64:
-            data = data.astype(np.int32)
-        img = nib.MGHImage(data, layer.affine)
+        img = nib.MGHImage(_mgh_dtype(data), affine)
+        if data.ndim == 4 and layer.frame_time:
+            img.header.set_zooms(img.header.get_zooms()[:3] + (1000.0 * layer.frame_time,))
     else:
-        img = nib.Nifti1Image(data, layer.affine)
+        img = nib.Nifti1Image(data.astype(np.int32) if data.dtype == np.int64 else data, affine)
         img.header.set_xyzt_units("mm", "sec")
+        if data.ndim == 4 and layer.frame_time:
+            img.header.set_zooms(img.header.get_zooms()[:3] + (layer.frame_time,))
     nib.save(img, path)
     extra = []
     if layer.cmap == "lut":
@@ -255,6 +294,12 @@ def load_canonical(path):
     img = nib.load(path)
     data = np.asanyarray(img.dataobj)
     affine = np.asarray(img.affine, dtype=float).copy()
+    if data.dtype.names:
+        print(f"[load] {os.path.basename(path)}: colour volume, opened as frames {', '.join(data.dtype.names)}")
+        data = np.stack([data[c] for c in data.dtype.names], axis=-1)
+    elif np.iscomplexobj(data):
+        print(f"[load] {os.path.basename(path)}: complex volume, showing the magnitude")
+        data = np.abs(data)
 
     while data.ndim > 3 and data.shape[-1] == 1:
         data = data[..., 0]
@@ -286,6 +331,17 @@ def load_canonical(path):
     while len(_CACHE) > config.CACHE_MAX_VOLUMES:
         _CACHE.popitem(last=False)
     return data, affine
+
+
+def _frame_time(img):
+    """Time between the frames of a 4D image in seconds, 0 when the header has none."""
+    zooms = img.header.get_zooms()
+    if len(zooms) < 4 or not np.isfinite(zooms[3]) or zooms[3] <= 0:
+        return 0.0
+    if isinstance(img, nib.MGHImage):
+        return float(zooms[3]) / 1000.0
+    unit = img.header.get_xyzt_units()[1] if hasattr(img.header, "get_xyzt_units") else "sec"
+    return float(zooms[3]) * {"msec": 1e-3, "usec": 1e-6}.get(unit, 1.0)
 
 
 def guess_is_label(path, data, has_sidecar=False):
@@ -328,7 +384,9 @@ def load_volume_layer(path, as_overlay=False, report=None):
     if report:
         report(("status", f"Loading {os.path.basename(path)} ..."))
     data, affine = load_canonical(path)
-    layer = Layer(name=display_name(path), path=path, data=data, affine=affine)
+    img = nib.load(path)
+    layer = Layer(name=display_name(path), path=path, data=data, affine=affine,
+                  disk_ornt=io_orientation(img.affine), frame_time=_frame_time(img))
     sidecar = luts.find_sidecar(path)
     layer.is_label = guess_is_label(path, data, has_sidecar=bool(sidecar))
     if layer.is_label and sidecar:
@@ -357,6 +415,27 @@ def load_volume_layer(path, as_overlay=False, report=None):
 # =========================================================================
 # surfaces and streamlines
 # =========================================================================
+def _tkr_to_scanner(meta):
+    """tkregister RAS -> scanner RAS from the volume geometry of a surface (None if incomplete).
+
+    For a conformed volume this is a shift by c_ras; volumes with other axes also need a rotation.
+    """
+    try:
+        if not str(meta["valid"]).strip().startswith("1"):
+            return None
+        dims, vox = np.asarray(meta["volume"], float), np.asarray(meta["voxelsize"], float)
+        axes = np.column_stack([np.asarray(meta[k], float) for k in ("xras", "yras", "zras")]) * vox
+        cras = np.asarray(meta["cras"], float)
+    except (KeyError, TypeError, ValueError):
+        return None
+    scanner = np.eye(4)
+    scanner[:3, :3], scanner[:3, 3] = axes, cras - axes @ (dims / 2.0)
+    tkr = np.eye(4)
+    tkr[:3, :3] = np.array([[-1, 0, 0], [0, 0, 1], [0, -1, 0]], float) * vox
+    tkr[:3, 3] = -tkr[:3, :3] @ (dims / 2.0)
+    return scanner @ np.linalg.inv(tkr)
+
+
 def load_surface(path, report=None):
     """Return (vertices (N,3) in scanner RAS mm, faces (M,3))."""
     if report:
@@ -370,8 +449,11 @@ def load_surface(path, report=None):
     else:
         verts, faces, meta = nib.freesurfer.read_geometry(path, read_metadata=True)
         if config.FS_SURFACE_ADD_CRAS:
+            full = _tkr_to_scanner(meta) if meta else None
             cras = meta.get("cras") if meta else None
-            if cras is not None:
+            if full is not None:
+                verts = verts @ full[:3, :3].T + full[:3, 3]
+            elif cras is not None:
                 verts = verts + np.asarray(cras, dtype=float)
             else:
                 print(f"[surface] {os.path.basename(path)}: no c_ras in header, "

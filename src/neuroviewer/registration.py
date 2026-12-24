@@ -90,9 +90,12 @@ def work_dir():
 
 
 def new_run_dir(tag):
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", tag)[:60]
-    d = os.path.join(work_dir(), time.strftime("%Y%m%d-%H%M%S") + "_" + safe)
-    os.makedirs(d, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", re.sub(r"\.(nii\.gz|nii|mgz|mgh)\b", "", tag))[:60]
+    base = os.path.join(work_dir(), time.strftime("%Y%m%d-%H%M%S") + "_" + safe)
+    d, k = base, 2
+    while os.path.exists(d):                     # two runs started in the same second
+        d, k = f"{base}_{k}", k + 1
+    os.makedirs(d)
     return d
 
 
@@ -102,7 +105,7 @@ def layer_to_nifti(layer, path, binary=False):
     if binary:
         data = (data != 0).astype(np.float32)
     elif layer.cmap == "lut":
-        data = np.asarray(data, np.int32)
+        data = np.rint(np.nan_to_num(data)).astype(np.int32)
     else:
         data = np.asarray(data, np.float32)
     nib.save(nib.Nifti1Image(data, layer.affine), path)
@@ -396,6 +399,10 @@ REGIONS = ("cortex", "all labels", "shown ROIs")
 NUMBERING = ("FreeSurfer-like (lh 1001.., rh 2001..)", "atlas IDs")
 
 
+_LEFT = re.compile(r"(^|[_\-.\s])(lh|l|left)([_\-.\s]|$)", re.IGNORECASE)
+_RIGHT = re.compile(r"(^|[_\-.\s])(rh|r|right)([_\-.\s]|$)", re.IGNORECASE)
+
+
 def _hemisphere(layer, idx, original):
     """+1 right / -1 left for voxels idx (N, 3): FreeSurfer cortical labels first, else the midline."""
     lh = np.isin(original, config.LH_CORTEX_LABELS)
@@ -409,6 +416,47 @@ def _hemisphere(layer, idx, original):
     return side
 
 
+def atlas_sides(ids, entries):
+    """{atlas ID: -1 left, +1 right} from the parcel names, or None when a name has no side."""
+    out = {}
+    for aid in ids:
+        name = entries.get(int(aid), ("", None))[0]
+        left, right = bool(_LEFT.search(name)), bool(_RIGHT.search(name))
+        if left == right:
+            return None
+        out[int(aid)] = -1 if left else 1
+    return out or None
+
+
+def freesurfer_numbers(ids, sides):
+    """{(side, atlas ID): label} with left labels from 1001 and right labels from 2001.
+
+    `ids` are ALL the parcels of the atlas and not those found in one subject, so a label means the
+    same parcel in every subject. Without sides in the names (bilateral atlas) the label is
+    1000 or 2000 plus the atlas ID, or plus its rank when the IDs go beyond 999.
+    """
+    ids = sorted(int(a) for a in ids)
+    out = {}
+    for side, base in ((-1, 1000), (1, 2000)):
+        if sides is not None:
+            mine = [a for a in ids if sides[a] == side]
+            out.update({(side, a): base + j for j, a in enumerate(mine, start=1)})
+        elif ids and ids[-1] <= 999:
+            out.update({(side, a): base + a for a in ids})
+        else:
+            out.update({(side, a): base + j for j, a in enumerate(ids, start=1)})
+    return out
+
+
+def _fill_nearest(values, where, allowed, sampling):
+    """`values` at the voxels `where`, taken from the nearest voxel of `allowed`."""
+    if not allowed.any():
+        raise RuntimeError("the warped atlas is empty; check the registration")
+    ind = ndimage.distance_transform_edt(~allowed, return_distances=False, return_indices=True,
+                                         sampling=sampling)
+    return values[ind[0][where], ind[1][where], ind[2][where]]
+
+
 def reparcellate(label_layer, intensity_layer, atlas, kind="SyN (fast)", region="cortex",
                  numbering=NUMBERING[0], keep_other=True, shown=None, backend=None, report=None):
     """Bring `atlas` into the space of `label_layer` and replace the chosen region with it.
@@ -417,7 +465,8 @@ def reparcellate(label_layer, intensity_layer, atlas, kind="SyN (fast)", region=
        label mask when no intensity image is given);
     2. warp the atlas onto the label grid (generic label interpolation);
     3. inside the region (cortex labels by default), take the atlas labels and
-       fill uncovered voxels from the nearest atlas label;
+       fill uncovered voxels from the nearest atlas label; when the parcel names
+       carry a hemisphere, a voxel only takes parcels of its own hemisphere;
     4. keep the other labels (e.g. aseg subcortical structures) if asked.
     Returns a new label Layer with its own LUT.
     """
@@ -463,55 +512,59 @@ def reparcellate(label_layer, intensity_layer, atlas, kind="SyN (fast)", region=
     if not target.any():
         raise RuntimeError("the region to reparcellate is empty")
 
-    # nearest atlas label for target voxels the warped atlas does not cover
-    atl = np.where(target, warped, 0)
-    holes = target & (atl == 0)
-    if holes.any():
-        src = warped != 0
-        if not src.any():
-            raise RuntimeError("the warped atlas is empty; check the registration")
-        _, ind = ndimage.distance_transform_edt(~src, return_indices=True,
-                                                sampling=np.abs(np.diag(label_layer.affine)[:3]))
-        atl[holes] = warped[ind[0][holes], ind[1][holes], ind[2][holes]]
-        print(f"[reparcel] {int(holes.sum())} region voxels outside the atlas filled from the nearest parcel")
-
     atlas_entries = {}
     if lut_p and os.path.isfile(lut_p):
         atlas_entries, _, _ = luts.parse_lut_file(lut_p)
+    atlas_ids = np.unique(np.asanyarray(nib.load(img_p).dataobj))
+    atlas_ids = np.unique(np.rint(atlas_ids[np.isfinite(atlas_ids)]).astype(np.int64))
+    atlas_ids = [int(a) for a in atlas_ids if a != 0]
+    sides = atlas_sides(atlas_ids, atlas_entries)
+
+    tidx = np.argwhere(target)
+    tvals = warped[target]
+    side = _hemisphere(label_layer, tidx, orig[target])
+    sampling = label_layer.voxel_sizes()
+    moved = 0
+    for hemi in ((-1, 1) if sides is not None else (0,)):
+        own = [a for a in atlas_ids if hemi == 0 or sides[a] == hemi]
+        todo = (~np.isin(tvals, own)) & ((side == hemi) | (hemi == 0))
+        if todo.any():
+            v = tidx[todo]
+            tvals[todo] = _fill_nearest(warped, (v[:, 0], v[:, 1], v[:, 2]), np.isin(warped, own), sampling)
+            moved += int(todo.sum())
+    if moved:
+        print(f"[reparcel] {moved} region voxels outside the atlas, or across the midline, take the nearest parcel")
+
     out = np.where(~target, orig, 0).astype(np.int32) if keep_other else np.zeros_like(orig)
     lut = luts.LUT(luts._unique_name(f"{atlas.name} on {label_layer.name}"))
     base_lut = label_layer.lut
     if keep_other:
         for v in np.unique(out[out != 0]):
             lut.set_entry(int(v), base_lut.label_name(v), base_lut.rgb255(v))
-    ids = np.unique(atl[target])
-    ids = ids[ids != 0]
-    tidx = np.argwhere(target)
-    tvals = atl[target]
+
+    def entry(aid):
+        nm, col = atlas_entries.get(int(aid), (f"parcel {aid}", None))
+        return nm, col if col is not None else luts.fallback_color(int(aid))
+
     if numbering.startswith("FreeSurfer"):
-        side = _hemisphere(label_layer, tidx, orig[target])
+        numbers = freesurfer_numbers(atlas_ids, sides)
         new_vals = np.zeros_like(tvals)
-        for hemi, base, tag in ((-1, 1000, "lh"), (1, 2000, "rh")):
-            sel = side == hemi
-            hemi_ids = np.unique(tvals[sel])
-            for j, aid in enumerate(hemi_ids, start=1):
-                nv = base + j
-                new_vals[sel & (tvals == aid)] = nv
-                nm, col = atlas_entries.get(int(aid), (f"parcel {aid}", None))
-                if not re.search(r"(^|[_\-\s])(LH|RH|lh|rh|Left|Right)([_\-\s]|$)", nm):
-                    nm = f"{tag}-{nm}"
-                lut.set_entry(nv, f"ctx-{nm}" if not nm.startswith("ctx") else nm,
-                              col if col is not None else luts.fallback_color(int(aid)))
+        for hemi, tag in ((-1, "lh"), (1, "rh")):
+            for aid in np.unique(tvals[side == hemi]):
+                nv = numbers[(hemi, int(aid))]
+                new_vals[(side == hemi) & (tvals == aid)] = nv
+                nm, col = entry(aid)
+                nm = nm if sides is not None else f"{tag}-{nm}"
+                lut.set_entry(nv, nm if nm.startswith("ctx") else f"ctx-{nm}", col)
         tvals = new_vals
     else:
         offset = 0
-        if keep_other and np.intersect1d(ids, np.unique(out)).size:
+        if keep_other and np.intersect1d(atlas_ids, np.unique(out)).size:
             offset = config.REPARCEL_ATLAS_OFFSET
             print(f"[reparcel] atlas IDs collide with kept labels; atlas IDs shifted by {offset}")
-        for aid in ids:
-            nm, col = atlas_entries.get(int(aid), (f"parcel {aid}", None))
-            lut.set_entry(int(aid) + offset, nm, col if col is not None else luts.fallback_color(int(aid)))
-        tvals = np.where(tvals != 0, tvals + offset, 0)
+        for aid in np.unique(tvals):
+            lut.set_entry(int(aid) + offset, *entry(aid))
+        tvals = tvals + offset
     out[tidx[:, 0], tidx[:, 1], tidx[:, 2]] = tvals
     luts.register(lut)
     name = f"{label_layer.name.split('/')[-1]} -> {atlas.name}"
@@ -519,6 +572,7 @@ def reparcellate(label_layer, intensity_layer, atlas, kind="SyN (fast)", region=
     layer.lut_name = lut.name
     layer.opacity = label_layer.opacity if label_layer.cmap == "lut" else config.LABEL_OPACITY
     layer.transform = res
+    layer.disk_ornt = label_layer.disk_ornt
     print(f"[reparcel] {name}: {len(np.unique(out)) - 1} labels in {time.time() - t0:.0f} s "
           f"(work folder {folder})")
     return layer

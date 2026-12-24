@@ -94,10 +94,11 @@ def _register_job(v, report=None):
 def _apply_reg_job(v, report=None):
     res, L = v["reg"], v["layer"]
     folder = res.folder
-    src = registration.layer_to_nifti(L, os.path.join(folder, f"apply_{abs(hash(L.name)) % 10**6}.nii.gz"))
+    base = os.path.join(folder, f"apply_{abs(hash(L.name)) % 10**6}")
+    src = registration.layer_to_nifti(L, base + ".nii.gz")
     ref = res.moving if v["inverse"] else res.fixed
     lab = L.cmap == "lut"
-    dst = registration.apply_transforms(res, src, ref, src.replace(".nii.gz", "_warped.nii.gz"),
+    dst = registration.apply_transforms(res, src, ref, base + "_warped.nii.gz",
                                         "label" if lab else "linear", inverse=v["inverse"])
     nl = registration.load_result_layer(dst, f"{L.name} -> {'moving' if v['inverse'] else 'fixed'} "
                                              f"({res.label or res.kind})", is_label=lab, like=L)
@@ -139,6 +140,7 @@ def _slic_job(v, report=None):
         lut.set_entry(i, f"supervoxel {i}", luts.fallback_color(i))
     luts.register(lut)
     layer = loaders.layer_from_array(f"SLIC {n} | {img.name}", seg, affine, is_label=True)
+    layer.disk_ornt = (mask_layer if mask_layer is not None else img).disk_ornt
     layer.lut_name = lut.name
     return layer
 
@@ -343,6 +345,8 @@ class FeaturesMixin:
     def _edited(self, layer, structural=True):
         """After any edit: redraw, re-index in the background, update panels."""
         self.refresh(force=True)
+        if self.chk_vr.isChecked():
+            self._update_vr()
         if layer is self.active:
             self.layer_info.setText(layer.info_text())
         if structural:
@@ -474,7 +478,8 @@ class FeaturesMixin:
             L = self._active_label_layer()
             if L is None or self._editable(L) is None:
                 return
-            self._ensure_draw_entry(L)
+            if self.draw_tool != "eraser":
+                self._ensure_draw_entry(L)
             ax = panel.axis
             k = labelops.world_to_voxel(L, p)[ax]
             lo = np.zeros(3, int)
@@ -498,8 +503,11 @@ class FeaturesMixin:
             self.refresh(force=True)
         elif kind == "release" and self._stroke is not None:
             st, self._stroke = self._stroke, None
-            labelops.end_edit(st["layer"], st["touched"] or None)
-            self._edited(st["layer"], structural=False)
+            if st["touched"]:
+                labelops.end_edit(st["layer"], st["touched"])
+                self._edited(st["layer"], structural=False)
+            else:
+                labelops.cancel_edit(st["layer"])
 
     def _paint_at(self, p, refresh=True):
         st = self._stroke
@@ -550,9 +558,13 @@ class FeaturesMixin:
         labelops.begin_edit(L, lo, hi)
         touched, _ = labelops.paint_polygon(L, ax, pts, self.draw_label,
                                             not self.draw_panel.protect.isChecked())
-        labelops.end_edit(L, touched or None)
         self._last_draw_axis = ax
-        self._edited(L, structural=False)
+        if touched:
+            labelops.end_edit(L, touched)
+            self._edited(L, structural=False)
+        else:
+            labelops.cancel_edit(L)
+            self.render_all()
 
     def _line_event(self, panel, kind, p):
         if self._poly_panel is not None and self._poly_panel is not panel:
@@ -628,10 +640,16 @@ class FeaturesMixin:
         ax = self._last_draw_axis
         labelops.begin_edit(L)
         n = labelops.interpolate_slices(L, self.draw_label, ax)
-        labelops.end_edit(L, [self.draw_label])
-        self._edited(L, structural=False)
+        self._finish_fill(L, n)
         self.statusBar().showMessage(f"Interpolated {n} voxels of label {self.draw_label} along the "
                                      f"{slicing.AXIS_NAMES[ax]} slices", 8000)
+
+    def _finish_fill(self, layer, n):
+        if n:
+            labelops.end_edit(layer, [self.draw_label])
+            self._edited(layer, structural=False)
+        else:
+            labelops.cancel_edit(layer)
 
     def draw_fill_holes(self):
         L = self._active_label_layer()
@@ -639,8 +657,7 @@ class FeaturesMixin:
             return
         labelops.begin_edit(L)
         n = labelops.fill_holes(L, self.draw_label)
-        labelops.end_edit(L, [self.draw_label])
-        self._edited(L, structural=False)
+        self._finish_fill(L, n)
         self.statusBar().showMessage(f"Filled {n} voxels", 5000)
 
     def draw_save_note(self):

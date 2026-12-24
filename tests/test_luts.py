@@ -92,3 +92,14 @@ def test_outline_keeps_only_borders(tmp_path):
     _, alpha = slicing.colorize(layer, vals)
     assert alpha[2, 4] > 0          # border of the 17 block
     assert alpha[4, 4] == 0         # inside the block
+
+
+def test_names_that_end_in_a_number(tmp_path):
+    path = _write(tmp_path, "ba.txt", "44 Area 44 120 18 131 0\n45 Broca 10 20 30\n46 BA46 1 2 3 0\n")
+    entries, _, _ = luts.parse_lut_file(path)
+    assert entries == {44: ("Area 44", (120, 18, 131)), 45: ("Broca", (10, 20, 30)), 46: ("BA46", (1, 2, 3))}
+
+
+def test_unit_colours_without_fractions(tmp_path):
+    entries, _, _ = luts.parse_lut_file(_write(tmp_path, "u.txt", "0 none 0 0 0\n1 a 1 0 0\n2 b 0 1 0\n"))
+    assert entries[1][1] == (255, 0, 0) and entries[0][1] == (0, 0, 0)

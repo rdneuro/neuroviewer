@@ -4,6 +4,55 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-24
+
+A review of the whole code against known answers. **Redo label maps made with
+0.3.0 in these cases**: atlas reparcellations with FreeSurfer-like numbers, ROIs
+painted with the polygon tool, and edited label maps that were oblique.
+
+### Changed
+- **Reparcellation numbers are the same in every subject.** 1001.., 2001.. come
+  from the position of the parcel in the whole atlas. Before, they were counted
+  over the parcels found in that subject, so one missing parcel moved the number
+  of all the following ones (1002 was `Vis_2` in one subject and `Vis_3` in
+  another).
+- **Save layer as** writes on the voxel grid and in the voxel order of the file
+  the layer came from, with its repetition time.
+- Renaming or merging into a value that belongs to another ROI is refused; it
+  silently fused the two ROIs.
+
+### Fixed
+- Reparcellation: an atlas a couple of mm off the midline gave left cortex right
+  hemisphere numbers. Parcels now stay in their hemisphere.
+- Polygon tool: vertices were rounded to voxels and the border was always
+  included, so small shapes came out too large (40 % at a radius of 3 voxels,
+  9 % at 12). Now within 2 %.
+- Oblique label maps were saved on a larger, straight grid.
+- Labels stored as floats were truncated (16.99999 became 16).
+- Images stored as integers were rounded when resampled or merged.
+- The window of images with small values (diffusivities) collapsed to 0.001 -
+  0.001 when the opacity or any other control moved.
+- LUTs: names that end in a number (`Area 44`) got wrong names and colours;
+  colours between 0 and 1 in integer columns were shown as black.
+- RGB volumes (direction-encoded maps) and complex volumes open; int8 volumes
+  can be saved as MGZ.
+- FreeSurfer surfaces of volumes with rotated geometry were shifted only; the
+  full geometry is applied.
+- Apply a registration to a layer failed for files called `.nii.gz`.
+- Undo of a rename restores the note; a stroke that paints nothing no longer
+  creates an undo step or marks the layer as modified; the eraser no longer adds
+  entries to the LUT.
+- The volume rendering follows label edits; a spectral map leaves the 3D view
+  with its layer; a new search no longer lists results of the previous one.
+- Closing the window with work in progress no longer raises errors.
+- The slice number no longer runs into the orientation letter in narrow views;
+  the message of the ROI surfaces no longer stays at `1/12`.
+
+### Added
+- Tests of the real window with mouse events, run on every push on Python 3.9 -
+  3.13, and of ANTs registration on 3.12.
+- `docs/make_demo.py` records the pictures of the README from a public template.
+
 ## [0.3.0] - 2026-12-04
 
 ### Added

@@ -32,8 +32,9 @@ def resample_to(layer, ref_affine, ref_shape, order=1, cval=0.0):
     for k in range(int(ref_shape[2])):                    # slab by slab keeps the memory flat
         pts = np.stack([ii.ravel(), jj.ravel(), np.full(ii.size, k), np.ones(ii.size)])
         src_idx = (m @ pts)[:3]
-        out[:, :, k] = ndimage.map_coordinates(src, src_idx, order=order, mode="constant",
-                                               cval=cval).reshape(ii.shape)
+        # output=: by default the result takes the type of the input, which rounds integer images
+        out[:, :, k] = ndimage.map_coordinates(src, src_idx, output=np.float32, order=order,
+                                               mode="constant", cval=cval).reshape(ii.shape)
     return out
 
 
@@ -81,7 +82,7 @@ def merge(layers, ref, mode="weighted mean", weights=None, ct_threshold=300.0, t
         out[bone] = 1.0 + _unit(np.where(bone, ct, np.nan), 0, 100)[bone]
         out = np.nan_to_num(out)
     elif mode == "checkerboard":
-        sp = np.abs(np.diag(ref.affine)[:3])
+        sp = ref.voxel_sizes()
         g = np.indices(vols[0].shape)
         tiles = sum((g[d] * sp[d] // tile_mm).astype(int) for d in range(3)) % 2 == 0
         out = np.where(tiles, _unit(vols[0]), _unit(vols[1]))
@@ -90,6 +91,7 @@ def merge(layers, ref, mode="weighted mean", weights=None, ct_threshold=300.0, t
     names = " + ".join(re.sub(r"^[^/ ]+/", "", L.name) for L in layers)
     layer = loaders.layer_from_array(f"merge ({mode}) {names}"[:120], out.astype(np.float32),
                                      ref.affine, is_label=False, like=layers[0])
+    layer.disk_ornt = ref.disk_ornt
     return layer
 
 
@@ -100,6 +102,7 @@ def resampled_layer(layer, ref):
         data = np.rint(data).astype(np.int32)
     out = loaders.layer_from_array(f"{layer.name} @ {ref.name}", data, ref.affine,
                                    is_label=layer.cmap == "lut", like=layer)
+    out.disk_ornt = ref.disk_ornt
     if layer.cmap != "lut":
         out.cmap = layer.cmap
         out.vmin, out.vmax = layer.vmin, layer.vmax

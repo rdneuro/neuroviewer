@@ -138,3 +138,42 @@ def test_save_layer_roundtrip(tmp_path, ext):
     back = loaders.load_volume_layer(out[0])
     assert back.notes.get(17) == "hippocampus, check the tail" and len(back.pins) == 1
     assert np.array_equal(np.asarray(back.data), L.data)
+
+
+def test_polygon_area_is_not_inflated():
+    """Lesion volumes come from here: the painted area must be that of the drawn curve."""
+    t = np.linspace(0, 2 * np.pi, 100, endpoint=False)
+    for radius in (3.3, 6.7, 12.4):
+        areas = []
+        for shift in np.random.default_rng(0).uniform(-0.5, 0.5, (30, 2)):
+            L = _layer(np.zeros((60, 60, 3)))
+            c = 30 + shift
+            labelops.paint_polygon(L, 2, np.c_[c[0] + radius * np.cos(t), c[1] + radius * np.sin(t),
+                                              np.ones(100)], 5)
+            areas.append((L.data == 5).sum())
+        assert np.mean(areas) == pytest.approx(np.pi * radius ** 2, rel=0.02)
+
+
+def test_used_numbers_are_refused():
+    L = _layer(_two_blobs())
+    labelops.make_editable(L)
+    before = L.data.copy()
+    with pytest.raises(RuntimeError, match="already used"):
+        labelops.relabel(L, 17, 18, "x")
+    with pytest.raises(RuntimeError, match="already used"):
+        labelops.merge_labels(L, [17, 18], target=26)
+    assert np.array_equal(L.data, before) and not L.history
+    assert labelops.merge_labels(L, [17, 18], target=500) == 500
+
+
+def test_undo_brings_back_notes_names_and_redo():
+    L = _layer(_two_blobs())
+    labelops.make_editable(L)
+    L.notes[17] = "tail"
+    labelops.relabel(L, 17, 99, "renamed")
+    assert L.notes == {99: "tail"}
+    labelops.undo(L)
+    assert L.notes == {17: "tail"} and (L.data == 17).sum() == 20 ** 3
+    labelops.begin_edit(L)
+    labelops.cancel_edit(L)                       # a stroke that painted nothing keeps the redo step
+    assert labelops.redo(L) and (L.data == 99).sum() == 20 ** 3 and L.lut.label_name(99) == "renamed"

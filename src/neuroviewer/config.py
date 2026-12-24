@@ -116,7 +116,8 @@ ROI_SURFACE_NOTE = 60          # print a note when more ROI surfaces than this a
 ISO_COLOR = (0.85, 0.80, 0.70)
 ISO_ALPHA = 1.0
 DEFAULT_LABEL_SURFACES = "17 53"          # left/right hippocampus
-CORTEX_LABELS = ([3, 42] + list(range(1000, 1036)) + list(range(2000, 2036))
+# 1000-1999 (left) and 2000-2999 (right) also cover the parcels of Labels > Reparcellate
+CORTEX_LABELS = ([3, 42] + list(range(1000, 3000))
                  + list(range(11100, 11176)) + list(range(12100, 12176)))
 PC_MAX_POINTS = 200000
 PC_POINT_SIZE = 3
@@ -137,8 +138,8 @@ BRUSH_RADIUS_MM = 2.0          # default brush radius
 BRUSH_MAX_MM = 30.0
 SPLIT_MIN_CONTACT = 20         # neighbour split: contact voxels needed to count a neighbour
 SPLIT_NEIGHBOUR_MARGIN = 2     # voxels around the ROI searched for neighbours
-LH_CORTEX_LABELS = [3] + list(range(1000, 1036)) + list(range(11100, 11176))
-RH_CORTEX_LABELS = [42] + list(range(2000, 2036)) + list(range(12100, 12176))
+LH_CORTEX_LABELS = [3] + list(range(1000, 2000)) + list(range(11100, 11176))
+RH_CORTEX_LABELS = [42] + list(range(2000, 3000)) + list(range(12100, 12176))
 PIN_COLOR = (1.0, 0.85, 0.2)
 BRUSH_COLOR = (0.35, 0.95, 0.55)
 SKETCH_COLOR = (0.35, 0.85, 1.0)

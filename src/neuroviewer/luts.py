@@ -111,12 +111,12 @@ def _hex_to_rgb(text):
 
 
 def _rescale_unit_colours(entries):
-    """Scale colours to 0-255 when all lie in [0, 1] with fractional values; round to int."""
+    """Scale colours to 0-255 when all lie in [0, 1]; round to int."""
     raw = [c for _, c in entries.values() if c is not None]
     scale = 1.0
     if raw:
         flat = np.asarray(raw, dtype=float)
-        if flat.max() <= 1.0 and np.any((flat > 0) & (flat < 1)):
+        if 0.0 < flat.max() <= 1.0:
             scale = 255.0
     return {k: (n, None if c is None else tuple(int(round(v * scale)) for v in c))
             for k, (n, c) in entries.items()}
@@ -192,6 +192,7 @@ def _parse_whitespace(lines):
             except ValueError:
                 break
         nums.reverse()
+        nums = nums[-4:]                             # "44 Area 44 120 18 131 0": the name ends in 44
         n_name = len(toks) - 1 - len(nums)
         name = " ".join(toks[1:1 + n_name]) or f"label {idx}"
         rgb = _to_rgb(nums[:3]) if len(nums) >= 3 else None

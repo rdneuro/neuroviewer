@@ -183,6 +183,14 @@ class FuncWorker:
             self.signals.done.emit(res)
 
 
+def spin_decimals(vmin, vmax):
+    """Decimals that show a window with four significant digits (diffusivities are around 0.0007)."""
+    size = max(abs(vmin), abs(vmax), abs(vmax - vmin))
+    if not np.isfinite(size) or size <= 0:
+        return config.SPIN_DECIMALS
+    return int(np.clip(3 - np.floor(np.log10(size)), config.SPIN_DECIMALS, 12))
+
+
 def search_files(root, pattern, flag, report=None):
     """Walk `root` and report every neuroimaging file whose name matches."""
     pattern = (pattern or "").strip()
@@ -233,7 +241,8 @@ def build_roi_meshes(layer, labels, params, report=None):
     info = slicing.ensure_label_info(layer, report)
     arr, origin, spacing = slicing.label_array(layer)
     factor, infl = params
-    out, t0, t_last = [], time.time(), 0.0
+    out, t0 = [], time.time()
+    t_last = t0
     n = len(labels)
     built = 0
     for i, lab in enumerate(labels):
@@ -249,6 +258,8 @@ def build_roi_meshes(layer, labels, params, report=None):
         if report and now - t_last > 0.3:
             t_last = now
             report(("status", f"ROI surfaces of {layer.name}: {i + 1}/{n}"))
+    if report and time.time() - t0 > 0.3:
+        report(("status", f"ROI surfaces of {layer.name}: {n} ready"))
     print(f"[rois] {layer.name}: {n} surfaces ({built} new) in {time.time() - t0:.1f} s "
           f"| smoothing {factor:.2f}, inflate {infl}")
     return out
@@ -384,6 +395,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         self.pool = ThreadPoolExecutor(max_workers=config.IO_THREADS, thread_name_prefix="nv-io")
         self.serial_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nv-compute")
         self._jobs = set()
+        self._closing = False
         self._busy = 0
         self._search_flag = None
         self._search_count = 0
@@ -961,7 +973,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         start = os.path.dirname(self.active.path) if self.active is not None else self.root_edit.text()
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self, "Load LUT", start,
-            "Colour tables (*.txt *.ctbl *.lut *.tsv *.csv *.label);;All files (*)")
+            "Colour tables (*.txt *.ctbl *.lut *.tsv *.csv *.label *.xml);;All files (*)")
         if not path:
             return
         try:
@@ -1125,10 +1137,12 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         self.search_list.clear()
         self._search_count = 0
         self._search_root = root
-        self._search_flag = {"stop": False}
+        flag = self._search_flag = {"stop": False}
         self.search_info.setText(f"Searching {root} ...")
-        self._run(search_files, root, self.search_edit.text(), self._search_flag,
-                  done=self._search_done, progress=self._search_progress)
+        # messages of a search that was replaced by this one may still arrive: they are dropped
+        self._run(search_files, root, self.search_edit.text(), flag,
+                  done=lambda hits: self._search_done(hits) if flag is self._search_flag else None,
+                  progress=lambda msg: self._search_progress(msg) if flag is self._search_flag else None)
 
     def stop_search(self):
         if self._search_flag is not None:
@@ -1157,6 +1171,8 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
     # job runner
     # =====================================================================
     def _run(self, fn, *args, done=None, failed=None, progress=None, serial=False):
+        if self._closing:
+            return
         w = FuncWorker(fn, *args)
         self._jobs.add(w)
         w.signals.done.connect(lambda res, w=w: self._job_done(w, res, done))
@@ -1172,7 +1188,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
     def _job_done(self, w, res, done):
         self._jobs.discard(w)
         self._set_busy(-1)
-        if done is None:
+        if done is None or self._closing:
             return
         try:
             done(res)
@@ -1182,6 +1198,8 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
     def _job_failed(self, w, msg, failed):
         self._jobs.discard(w)
         self._set_busy(-1)
+        if self._closing:
+            return
         if failed is not None:
             failed(msg)
         self._error(msg)
@@ -1323,6 +1341,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
                 return
         self.layers.remove(layer)
         self._remove_roi_item(layer)
+        self._remove_spectral_item(layer)
         if self.vr_key is not None and self.vr_key[0] is layer:
             self._remove_vr()
         self.active = self.layers[-1] if self.layers else None
@@ -1359,8 +1378,10 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
                 self.lut_combo.addItem(layer.lut.name)
             self.lut_combo.setCurrentText(layer.lut.name)
             self.lut_row.setEnabled(is_lut)
-            step = max(abs(layer.vmax - layer.vmin) / 100.0, 10 ** (-config.SPIN_DECIMALS))
+            decimals = spin_decimals(layer.vmin, layer.vmax)
+            step = max(abs(layer.vmax - layer.vmin) / 100.0, 10.0 ** -decimals)
             for s, val in ((self.vmin_spin, layer.vmin), (self.vmax_spin, layer.vmax)):
+                s.setDecimals(decimals)
                 s.setSingleStep(step)
                 s.setValue(val)
                 s.setEnabled(not is_lut)
@@ -1386,8 +1407,10 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
             return
         was_lut = layer.cmap == "lut"
         layer.cmap = self.cmap_combo.currentText()
-        layer.vmin = float(self.vmin_spin.value())
-        layer.vmax = float(self.vmax_spin.value())
+        if self.sender() is self.vmin_spin:            # the boxes round: only what was typed counts
+            layer.vmin = float(self.vmin_spin.value())
+        elif self.sender() is self.vmax_spin:
+            layer.vmax = float(self.vmax_spin.value())
         layer.opacity = self.opacity_slider.value() / 100.0
         self.opacity_label.setText(f"{layer.opacity:.2f}")
         layer.clear_below = self.clear_chk.isChecked()
@@ -1734,6 +1757,14 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         self.vr_obj = None
         self.vr_key = None
 
+    def _remove_spectral_item(self, layer):
+        item = self._spectral_items.pop(id(layer), None)
+        if item is not None and item in self.scene:
+            row = self.scene.index(item)
+            self.panels["3d"].remove_object(item.obj)
+            self.scene.pop(row)
+            self.scene_list.takeItem(row)
+
     def _update_vr(self):
         layer = self.active
         if not self.chk_vr.isChecked() or layer is None:
@@ -1741,7 +1772,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
                 self._remove_vr()
             return
         hidden = frozenset(layer.hidden_labels) if layer.cmap == "lut" else frozenset()
-        key = (layer, layer.frame, hidden)
+        key = (layer, layer.frame, hidden, getattr(layer, "edit_gen", 0))
         try:
             if self.vr_obj is None or self.vr_key != key:
                 QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
@@ -1802,6 +1833,9 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
                 return
         self.stop_search()
         self._save_prefs()
+        self._closing = True
+        for timer in (self._reindex_timer, self._area_timer, self.roi_panel._debounce):
+            timer.stop()
         for ex in (self.pool, self.serial_pool):
             ex.shutdown(wait=False, cancel_futures=True)
         for p in self.panels.values():

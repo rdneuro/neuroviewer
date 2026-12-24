@@ -5,7 +5,8 @@ split / merge of ROIs, SLIC supervoxels and per-ROI measurements.
 Edits work on an editable copy of a layer (make_editable): an int32 array on
 an axis-aligned grid (RAS voxel order), so voxel index = round(inv(affine) @
 world) and array axis 0/1/2 is sagittal/coronal/axial, like the display grid.
-The copy keeps the load cache untouched.
+The copy keeps the load cache untouched. An oblique map is resampled for
+editing; saving puts the edited voxels back on its own grid (loaders.on_source_grid).
 
 Every edit goes through `begin_edit` (stores the old values of the touched
 box for undo) and `end_edit` (drops stale label statistics and meshes).
@@ -32,6 +33,9 @@ def make_editable(layer):
         raise RuntimeError(f"{layer.name} is 4D; only 3D label maps can be edited.")
     arr, origin, spacing = slicing.label_array(layer)
     arr = np.array(arr, dtype=np.int32, copy=True)
+    if not layer.is_axis_aligned():
+        layer.source = (np.rint(np.nan_to_num(layer.data)).astype(np.int32), layer.affine.copy(), arr.copy())
+        print(f"[edit] {layer.name} is oblique: edited on a resampled copy, saved on its own grid")
     aff = np.eye(4)
     aff[:3, :3] = np.diag(spacing)
     aff[:3, 3] = origin
@@ -57,12 +61,16 @@ def ensure_own_lut(layer):
 
 
 def new_label_layer(ref_layer, name="annotation"):
-    """Empty int32 label layer on the (axis-aligned) grid of `ref_layer`."""
+    """Empty int32 label layer on the (axis-aligned) grid of `ref_layer`; saved on the grid of its file."""
     from . import loaders  # noqa: PLC0415
     g = slicing.Grid.from_layer(ref_layer)
     data = np.zeros(tuple(int(d) for d in g.dims), dtype=np.int32)
     layer = loaders.layer_from_array(name, data, g.matrix, is_label=True)
     layer.editable = True
+    layer.modified = False
+    layer.disk_ornt = ref_layer.disk_ornt
+    if not ref_layer.is_axis_aligned():
+        layer.source = (np.zeros(ref_layer.shape3, np.int32), ref_layer.affine.copy(), data.copy())
     layer.label_info = {}
     layer.opacity = config.DRAW_LAYER_OPACITY
     layer.lut_name = luts.default_lut().name
@@ -76,18 +84,26 @@ def begin_edit(layer, lo=None, hi=None):
     lo = np.zeros(3, int) if lo is None else np.clip(np.asarray(lo, int), 0, arr.shape)
     hi = np.asarray(arr.shape) if hi is None else np.clip(np.asarray(hi, int), 0, arr.shape)
     sl = tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))
-    layer.history.append((sl, arr[sl].copy(), _lut_snapshot(layer)))
+    layer.history.append((sl, arr[sl].copy(), _snapshot(layer)))
     budget = config.UNDO_MAX_MB * 1e6
     while len(layer.history) > config.UNDO_LEVELS or (
             len(layer.history) > 1 and sum(h[1].nbytes for h in layer.history) > budget):
         layer.history.pop(0)
+    layer.redo_kept = list(layer.redo)
     layer.redo.clear()
     return sl
 
 
-def _lut_snapshot(layer):
+def cancel_edit(layer):
+    """Forget the last begin_edit: the edit changed nothing."""
+    layer.history.pop()
+    layer.redo[:] = layer.redo_kept
+
+
+def _snapshot(layer):
+    """LUT name, its entries (when the LUT belongs to the layer) and the notes."""
     lut = layer.lut
-    return (layer.lut_name, dict(lut.entries)) if lut.path == "" else (layer.lut_name, None)
+    return layer.lut_name, dict(lut.entries) if lut.path == "" else None, dict(layer.notes)
 
 
 def end_edit(layer, labels=None):
@@ -108,10 +124,11 @@ def end_edit(layer, labels=None):
 def _swap(layer, src, dst):
     if not src:
         return False
-    sl, block, lut_state = src.pop()
-    dst.append((sl, layer.data[sl].copy(), _lut_snapshot(layer)))
+    sl, block, state = src.pop()
+    dst.append((sl, layer.data[sl].copy(), _snapshot(layer)))
     layer.data[sl] = block
-    name, entries = lut_state
+    name, entries, notes = state
+    layer.notes = dict(notes)
     if entries is not None:
         lut = luts.get(name)
         lut.entries = dict(entries)
@@ -231,7 +248,8 @@ def paint_polygon(layer, axis, world_points, value, overwrite=True, only_label=N
     pts = np.asarray(world_points, float)
     if len(pts) < 3:
         return None, None
-    ijk = np.rint(np.c_[pts, np.ones(len(pts))] @ layer.inv_affine.T)[:, :3]
+    # vertices are not rounded: a voxel is painted when its centre lies inside the polygon
+    ijk = (np.c_[pts, np.ones(len(pts))] @ layer.inv_affine.T)[:, :3]
     k = int(np.rint(np.median(ijk[:, axis])))
     if not 0 <= k < arr.shape[axis]:
         return None, None
@@ -385,6 +403,7 @@ def _assign(layer, idx, parts, ids):
 def split_kmeans(layer, label, k, seed=None):
     """k compact parts by k-means on the voxel coordinates (mm)."""
     from scipy.cluster.vq import kmeans2  # noqa: PLC0415
+    from scipy.spatial import cKDTree  # noqa: PLC0415
     box = _box_of(layer.data, [label])
     if box is None:
         raise RuntimeError(f"label {label} is empty")
@@ -393,8 +412,7 @@ def split_kmeans(layer, label, k, seed=None):
     rng = np.random.default_rng(config.RANDOM_SEED if seed is None else seed)
     sample = xyz if len(xyz) <= 200000 else xyz[rng.choice(len(xyz), 200000, replace=False)]
     cent, _ = kmeans2(sample, k, minit="++", seed=int(rng.integers(1 << 31)))
-    d = ((xyz[:, None, :] - cent[None, :, :]) ** 2).sum(axis=2)
-    parts = d.argmin(axis=1)
+    parts = cKDTree(cent).query(xyz)[1]
     order = np.argsort(cent[:, 1])                      # name parts from posterior to anterior
     remap = np.empty(k, int)
     remap[order] = np.arange(k)
@@ -509,8 +527,7 @@ def apply_split(layer, label, result, ids=None, keep_first=False):
     elif ids is None:
         ids = free_ids(layer, len(used))
     ids = list(ids)[:len(used)]
-    remap = {p: i for i, p in enumerate(used)}
-    parts = np.array([remap[p] for p in parts])
+    parts = np.searchsorted(used, parts)
     parent_name = layer.lut.label_name(label)
     begin_edit(layer, box[0], box[1])
     register_parts(layer, label, ids, [f"{parent_name} {names[p]}" for p in used])
@@ -520,11 +537,17 @@ def apply_split(layer, label, result, ids=None, keep_first=False):
 
 
 def merge_labels(layer, labels, target=None, name=None):
-    """All `labels` become one label (`target`, default the smallest of them)."""
+    """All `labels` become one label (`target`, default the smallest of them).
+
+    `target` may be a new value, but not that of a label left out of the merge.
+    """
     labels = sorted({int(v) for v in labels})
     if len(labels) < 2:
         raise RuntimeError("select at least two ROIs to merge")
     target = labels[0] if target is None else int(target)
+    if target not in labels and (layer.data == target).any():
+        raise RuntimeError(f"label {target} is already used by {layer.lut.label_name(target)}; "
+                           "select it too, or give another value")
     box = _box_of(layer.data, labels)
     if box is None:
         raise RuntimeError("the selected labels are empty")
@@ -559,6 +582,9 @@ def delete_labels(layer, labels):
 def relabel(layer, old, new, name=None, rgb=None):
     """Change the value (and/or name and colour) of one label."""
     old, new = int(old), int(new)
+    if new != old and (layer.data == new).any():
+        raise RuntimeError(f"label {new} is already used by {layer.lut.label_name(new)}; "
+                           "merge the two ROIs, or give another value")
     lut = ensure_own_lut(layer)
     box = _box_of(layer.data, [old]) if new != old else None
     if box is not None:
