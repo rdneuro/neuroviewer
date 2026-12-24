@@ -111,6 +111,7 @@ class RegisterDialog(QtWidgets.QDialog):
         form.addRow("", self.inverse)
         form.addRow(QtWidgets.QLabel("Bring these layers along (same space as the moving image):"))
         self.along = QtWidgets.QListWidget()
+        self.along.ensurePolished()
         self.along.setMaximumHeight(110)
         for L in reversed(layers):
             it = QtWidgets.QListWidgetItem(L.name + ("  [labels]" if _is_label(L) else ""))
@@ -382,6 +383,7 @@ class SplitDialog(QtWidgets.QDialog):
         self.by.addItems(["length", "volume"])
         form.addRow("Fractions of", self.by)
         self.nb = QtWidgets.QListWidget()
+        self.nb.ensurePolished()
         self.nb.setMaximumHeight(130)
         lut = layer.lut
         for v, c in sorted(labelops.neighbour_labels(layer, label, config.SPLIT_NEIGHBOUR_MARGIN).items(),

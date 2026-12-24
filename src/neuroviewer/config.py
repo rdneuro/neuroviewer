@@ -52,8 +52,8 @@ RADIOLOGICAL = False           # False: patient left on screen left
 SAGITTAL_ANTERIOR_LEFT = True
 VIEW3D_DIRECTION = (-1.0, 0.65, 0.45)   # camera direction from the centre
 BG_2D = (0.0, 0.0, 0.0)
-BG_3D = (0.07, 0.07, 0.09)
-BG_3D_LIGHT = (0.92, 0.92, 0.94)
+BG_3D = (0.071, 0.075, 0.086)
+BG_3D_LIGHT = (0.955, 0.955, 0.95)
 # "nearest" shows the voxels; "linear" / "cubic" de-voxelise the slices
 SLICE_INTERP_2D = "nearest"
 SLICE_INTERP_3D = "linear"
@@ -63,12 +63,14 @@ SHOW_SLICE_INFO_2D = True
 SHOW_SLICES_3D = True
 SHOW_BOX_3D = True
 SHOW_CURSOR_3D = True
-CROSSHAIR_COLOR = (1.0, 0.30, 0.30)
+# Colours of the sagittal, coronal and axial planes: crosshair lines, view titles, slice edges
+PLANE_COLORS = ((0.92, 0.40, 0.36), (0.42, 0.76, 0.51), (0.41, 0.64, 0.93))
+CROSSHAIR_COLOR = None         # one colour for both lines, e.g. (1.0, 0.3, 0.3); None = PLANE_COLORS
 CROSSHAIR_WIDTH = 1.5
 CURSOR_SPHERE_RADIUS = 1.6
-CURSOR_SPHERE_COLOR = (1.0, 0.30, 0.30)
-OUTLINE_COLOR = (0.55, 0.55, 0.60)
-TEXT_COLOR = (0.95, 0.85, 0.35)
+CURSOR_SPHERE_COLOR = (0.93, 0.92, 0.88)
+OUTLINE_COLOR = (0.38, 0.40, 0.44)
+TEXT_COLOR = (0.93, 0.92, 0.88)
 TEXT_SIZE = 14
 SCREENSHOT_SCALE = 3
 
@@ -184,7 +186,7 @@ MERGE_CT_THRESHOLD = 300.0     # "CT bone on MR" merge: HU threshold of bone
 # ----------------------------------------------------------------- docks
 TIMECOURSE_HEIGHT = 170
 FILES_DOCK_WIDTH = 330
-RIGHT_DOCK_WIDTH = 320
+RIGHT_DOCK_WIDTH = 356
 
 # ======================================================== USER OVERRIDES
 # (everything above this marker is copied by `neuroviewer --write-config`)

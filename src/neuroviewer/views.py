@@ -191,23 +191,58 @@ class Style3D(vtkInteractorStyleTrackballCamera):
 # =========================================================================
 # panels
 # =========================================================================
+class ViewHeader(QtWidgets.QPushButton):
+    """Title of a view: bar in the colour of its plane, name, position."""
+
+    HEIGHT = 27
+
+    def __init__(self, title, axis, parent):
+        super().__init__(parent)
+        self.axis = axis
+        self.setObjectName("viewHeader")
+        self.setAccessibleName(title)
+        self.setFixedHeight(self.HEIGHT)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Click to show this view in the main position")
+        row = QtWidgets.QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 10, 0)
+        row.setSpacing(8)
+        self.bar = QtWidgets.QLabel()
+        self.bar.setFixedSize(4, self.HEIGHT)
+        self.name = QtWidgets.QLabel(title)
+        self.name.setObjectName("viewTitle")
+        self.place = QtWidgets.QLabel("")
+        self.place.setObjectName("viewPlace")
+        row.addWidget(self.bar)
+        row.addWidget(self.name)
+        row.addStretch(1)
+        row.addWidget(self.place)
+        for label in (self.bar, self.name, self.place):
+            label.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def paint(self, is_main):
+        self.setStyleSheet(themes.header_qss(is_main))
+        color = themes.get()["planes"][self.axis] if self.axis is not None else "transparent"
+        self.bar.setStyleSheet(f"background: {color};")
+
+    def set_place(self, text):
+        self.place.setText(text)
+
+
 class ViewPanel(QtWidgets.QFrame):
     """Title bar + embedded vedo.Plotter."""
 
-    def __init__(self, key, title, controller, background, parent):
+    def __init__(self, key, title, controller, background, parent, axis=None):
         super().__init__(parent)
         self.key = key
         self.title = title
         self.controller = controller
         self.grid = None
-        self.setFrameShape(QtWidgets.QFrame.Shape.StyledPanel)
+        self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        self.header = QtWidgets.QPushButton(title, self)
-        self.header.setFlat(True)
-        self.header.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.header.setToolTip("Click to show this view in the main position")
+        self.header = ViewHeader(title, axis, self)
         self.header.clicked.connect(lambda: controller.promote_view(self.key))
         self.vtk_widget = QVTKRenderWindowInteractor(self)
         layout.addWidget(self.header)
@@ -232,7 +267,7 @@ class ViewPanel(QtWidgets.QFrame):
 
     def set_highlight(self, is_main):
         self._is_main = bool(is_main)
-        self.header.setStyleSheet(themes.header_qss(self._is_main))
+        self.header.paint(self._is_main)
 
     def apply_theme(self):
         self.set_highlight(getattr(self, "_is_main", False))
@@ -336,7 +371,7 @@ class Slice2DPanel(ViewPanel):
 
     def __init__(self, axis, controller, parent):
         name = slicing.AXIS_NAMES[axis]
-        super().__init__(name, name.capitalize(), controller, config.BG_2D, parent)
+        super().__init__(name, name.capitalize(), controller, config.BG_2D, parent, axis)
         self.axis = axis
         self.normal = np.eye(3)[axis]
         self.sign, self.up = view_geometry(axis)
@@ -346,7 +381,7 @@ class Slice2DPanel(ViewPanel):
         self.show_cross = config.SHOW_CROSSHAIR_2D
         self.show_orient = config.SHOW_ORIENTATION_2D
         self.show_info = config.SHOW_SLICE_INFO_2D
-        self.crosshair = Crosshair2D()
+        self.crosshair = Crosshair2D(axis)
         for act in self.crosshair.actors:
             self.renderer.AddActor(act)
         self.crosshair.set_visible(False)
@@ -469,6 +504,7 @@ class Slice2DPanel(ViewPanel):
             self.image_actor = None
         self.crosshair.set_visible(False)
         self.info.SetInput("")
+        self.header.set_place("")
         self.grid = None
 
     def reset_camera(self, render=True):
@@ -513,6 +549,7 @@ class Slice2DPanel(ViewPanel):
         offset = self.sign * 0.5 * float(self.grid.spacing[self.axis])
         self.crosshair.update(cursor, self.grid, self.axis, offset)
         self._slice_number = f"{int(idx[self.axis]) + 1}/{int(self.grid.dims[self.axis])}"
+        self.header.set_place(f"{'xyz'[self.axis]}  {cursor[self.axis]:.1f} mm")
         self._write_info()
         pins = getattr(self.controller, "current_pins", lambda: [])()
         self.pins.update_visibility(pins, self.axis, cursor[self.axis],
@@ -531,8 +568,11 @@ class Slice2DPanel(ViewPanel):
 
 
 class Crosshair2D(slicing.Crosshair):
-    def __init__(self):
-        super().__init__(config.CROSSHAIR_COLOR, config.CROSSHAIR_WIDTH)
+    """Each line has the colour of the plane it stands for."""
+
+    def __init__(self, axis):
+        first, second = slicing.inplane_axes(axis)
+        super().__init__((themes.plane_rgb(second), themes.plane_rgb(first)), config.CROSSHAIR_WIDTH)
 
 
 class View3DPanel(ViewPanel):
@@ -541,6 +581,10 @@ class View3DPanel(ViewPanel):
         super().__init__("3d", "3D", controller, themes.bg_3d(), parent)
         self.set_style(Style3D())
         self.plane_actors = {}
+        self.plane_edges = {}
+        for axis in range(3):
+            self.plane_edges[axis] = _line_actor(themes.plane_rgb(axis), 1.5)
+            self.renderer.AddActor(self.plane_edges[axis][0])
         self.slices_visible = config.SHOW_SLICES_3D
         self.box_visible = config.SHOW_BOX_3D
         self.cursor_visible = config.SHOW_CURSOR_3D
@@ -584,13 +628,16 @@ class View3DPanel(ViewPanel):
         for act in self.plane_actors.values():
             act.SetVisibility(bool(self.slices_visible))
             slicing.set_interpolation(act, self.interp)
+        self._show_edges()
         self.outline.SetVisibility(bool(self.box_visible) and self.grid is not None)
         self.sphere.SetVisibility(bool(self.cursor_visible) and self.grid is not None)
 
     def apply_theme(self):
         super().apply_theme()
         self.renderer.SetBackground(*themes.bg_3d())
-        self.info.GetTextProperty().SetColor(*themes.text_3d())
+        prop = self.info.GetTextProperty()
+        prop.SetColor(*themes.text_3d())
+        prop.SetShadow(themes.CURRENT["name"] == "dark")
 
     def set_scene(self, plane_images, grid):
         self.clear_scene()
@@ -602,6 +649,7 @@ class View3DPanel(ViewPanel):
             self.renderer.AddViewProp(act)
         self.outline_src.SetBounds(*grid.bounds())
         self.outline.SetVisibility(bool(self.box_visible))
+        self._show_edges()
         self.sphere.SetVisibility(bool(self.cursor_visible))
         self.reset_camera(render=False)
 
@@ -609,6 +657,8 @@ class View3DPanel(ViewPanel):
         for act in self.plane_actors.values():
             self.renderer.RemoveViewProp(act)
         self.plane_actors = {}
+        for act, _ in self.plane_edges.values():
+            act.SetVisibility(False)
         self.outline.SetVisibility(False)
         self.sphere.SetVisibility(False)
         self.info.SetInput("")
@@ -633,6 +683,7 @@ class View3DPanel(ViewPanel):
     def update_cursor(self, cursor, idx):
         self.sphere_src.SetCenter(*[float(v) for v in cursor])
         self.sphere_src.Modified()
+        self._move_edges(cursor)
         self.info.SetInput(f"RAS {cursor[0]:.1f}, {cursor[1]:.1f}, {cursor[2]:.1f} mm")
 
     def pick_at(self, x, y):
@@ -644,7 +695,32 @@ class View3DPanel(ViewPanel):
         self.slices_visible = bool(flag)
         for act in self.plane_actors.values():
             act.SetVisibility(self.slices_visible)
+        self._show_edges()
         self.render()
+
+    def _show_edges(self):
+        for act, _ in self.plane_edges.values():
+            act.SetVisibility(bool(self.slices_visible) and self.grid is not None)
+
+    def _move_edges(self, cursor):
+        """The border of each slice, in the colour of its plane."""
+        if self.grid is None:
+            return
+        half = 0.5 * self.grid.spacing
+        lo, hi = self.grid.lo - half, self.grid.hi + half
+        for axis, (_, poly) in self.plane_edges.items():
+            u, v = slicing.inplane_axes(axis)
+            points, cells = vtkPoints(), vtkCellArray()
+            cells.InsertNextCell(5)
+            for i, (a, b) in enumerate(((lo, lo), (hi, lo), (hi, hi), (lo, hi))):
+                p = np.array(cursor, dtype=float)
+                p[u], p[v] = a[u], b[v]
+                points.InsertNextPoint(*p)
+                cells.InsertCellPoint(i)
+            cells.InsertCellPoint(0)
+            poly.SetPoints(points)
+            poly.SetLines(cells)
+            poly.Modified()
 
     def set_outline_visible(self, flag):
         self.box_visible = bool(flag)

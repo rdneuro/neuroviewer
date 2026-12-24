@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import config
+from . import config, icons
 
 TOOLS = (("navigate", "Navigate", "No drawing: the views behave as usual"),
          ("brush", "Brush", "Paint a disk of the current label (left drag)"),
@@ -35,8 +35,11 @@ class DrawPanel(QtWidgets.QWidget):
         super().__init__()
         self.window = window
         self.rgb = (255, 80, 80)
+        self.setObjectName("dockBody")
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground)
         v = QtWidgets.QVBoxLayout(self)
-        v.setContentsMargins(4, 4, 4, 4)
+        v.setContentsMargins(8, 10, 8, 8)
+        v.setSpacing(8)
 
         self.target = QtWidgets.QLabel("Target: (select a label layer)")
         self.target.setWordWrap(True)
@@ -53,10 +56,16 @@ class DrawPanel(QtWidgets.QWidget):
 
         box = QtWidgets.QGroupBox("Tool")
         grid = QtWidgets.QGridLayout(box)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(3)
         self.tool_group = QtWidgets.QButtonGroup(self)
         self.tool_buttons = {}
         for i, (key, text, tip) in enumerate(TOOLS):
             b = QtWidgets.QToolButton(text=text)
+            icons.bind(b, key)
+            b.setIconSize(QtCore.QSize(20, 20))
+            b.setObjectName("tool")
+            b.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             b.setCheckable(True)
             b.setToolTip(tip)
             b.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
@@ -85,10 +94,10 @@ class DrawPanel(QtWidgets.QWidget):
         self.color_btn = QtWidgets.QPushButton()
         self.color_btn.setFixedWidth(28)
         self.color_btn.clicked.connect(self._pick_color)
-        b_new = QtWidgets.QToolButton(text="New")
+        b_new = icons.bind(QtWidgets.QToolButton(), "add")
         b_new.setToolTip("First unused label value")
         b_new.clicked.connect(window.draw_new_label_id)
-        b_pick = QtWidgets.QToolButton(text="Pick")
+        b_pick = icons.bind(QtWidgets.QToolButton(), "pick")
         b_pick.setToolTip("Take the label under the cursor")
         b_pick.clicked.connect(window.draw_pick_label)
         lrow.addWidget(self.label_id, 1)
@@ -97,7 +106,7 @@ class DrawPanel(QtWidgets.QWidget):
         lrow.addWidget(b_pick)
         form.addRow("Label", lrow)
         self.name = QtWidgets.QLineEdit()
-        self.name.setPlaceholderText("name of this label (e.g. lesion, hippocampal tail)")
+        self.name.setPlaceholderText("lesion, hippocampal tail, ...")
         self.name.editingFinished.connect(window.draw_name_changed)
         form.addRow("Name", self.name)
         v.addLayout(form)
@@ -108,27 +117,28 @@ class DrawPanel(QtWidgets.QWidget):
         v.addWidget(self.erase_only)
 
         row = QtWidgets.QHBoxLayout()
-        b = QtWidgets.QPushButton("Undo")
+        b = icons.bind(QtWidgets.QPushButton("Undo"), "undo")
         b.clicked.connect(window.undo_edit)
         row.addWidget(b)
-        b = QtWidgets.QPushButton("Redo")
+        b = icons.bind(QtWidgets.QPushButton("Redo"), "redo")
         b.clicked.connect(window.redo_edit)
         row.addWidget(b)
         v.addLayout(row)
         row = QtWidgets.QHBoxLayout()
-        b = QtWidgets.QPushButton("Interpolate slices")
+        b = icons.bind(QtWidgets.QPushButton("Interpolate slices"), "interpolate")
         b.setToolTip("Fill the slices between the drawn contours of the current label\n"
                      "(along the view you drew in last)")
         b.clicked.connect(window.draw_interpolate)
         row.addWidget(b)
-        b = QtWidgets.QPushButton("Fill holes")
+        b = icons.bind(QtWidgets.QPushButton("Fill holes"), "fill")
         b.setToolTip("Fill enclosed holes of the current label (3D)")
         b.clicked.connect(window.draw_fill_holes)
         row.addWidget(b)
         v.addLayout(row)
 
-        box = QtWidgets.QGroupBox("Measures and note (current label)")
+        box = QtWidgets.QGroupBox("Measures and note of this label")
         mv = QtWidgets.QVBoxLayout(box)
+        mv.setContentsMargins(0, 0, 0, 0)
         self.measure = QtWidgets.QLabel("-")
         self.measure.setWordWrap(True)
         self.measure.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -144,6 +154,7 @@ class DrawPanel(QtWidgets.QWidget):
 
         box = QtWidgets.QGroupBox("Pins")
         pv = QtWidgets.QVBoxLayout(box)
+        pv.setContentsMargins(0, 0, 0, 0)
         self.pins = QtWidgets.QListWidget()
         self.pins.setMaximumHeight(110)
         self.pins.itemDoubleClicked.connect(lambda it: window.goto_pin(self.pins.row(it)))
@@ -195,7 +206,7 @@ class DrawPanel(QtWidgets.QWidget):
             self.window.draw_name_changed()
 
     def _paint_color(self):
-        self.color_btn.setStyleSheet(f"background: rgb{self.rgb};")
+        self.color_btn.setStyleSheet(f"background: rgb{self.rgb}; border: none;")
 
     def set_pins(self, pins):
         self.pins.clear()

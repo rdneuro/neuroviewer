@@ -10,6 +10,18 @@ A review of the whole code against known answers. **Redo label maps made with
 0.3.0 in these cases**: atlas reparcellations with FreeSurfer-like numbers, ROIs
 painted with the polygon tool, and edited label maps that were oblique.
 
+### New look
+- The window was redrawn: icons, one text font (Atkinson Hyperlegible Next, which
+  keeps 0/O and 1/l/I apart), quieter panels and a proper light theme.
+- **Each plane has one colour everywhere**: red sagittal (x), green coronal (y),
+  blue axial (z). It paints the crosshair lines, the titles of the views, the
+  edges of the slices in 3D and the coordinates in the status bar. For the old
+  red crosshair, set `CROSSHAIR_COLOR = (1.0, 0.3, 0.3)` in the config file.
+- The title of each view shows its position in mm.
+- Layers and colormaps show a sample of their colours; the Display tab shows only
+  the controls that mean something for the layer.
+- A start page, and files can be dropped on the window.
+
 ### Changed
 - **Reparcellation numbers are the same in every subject.** 1001.., 2001.. come
   from the position of the parcel in the whole atlas. Before, they were counted

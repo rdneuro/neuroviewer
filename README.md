@@ -58,10 +58,14 @@ Linux AppImage is attached to each GitHub release.
 
 - **Files** (left): folder tree filtered to neuroimaging files, plus a
   recursive search under the root folder (name filter such as `aseg`,
-  `*T1*.nii.gz`; blank = everything). Double click opens a file.
+  `*T1*.nii.gz`; blank = everything). Double click opens a file; dropping files
+  on the window opens them too.
 - **Views** (centre): one main view and three side views (layout `1+3`,
   `2x2` or `1x1`). Click a panel title, a toolbar button or `Ctrl+1..4` to put
-  3D / sagittal / coronal / axial in the main position.
+  3D / sagittal / coronal / axial in the main position. Each plane has one
+  colour everywhere, as in direction-coded tractography: **red** sagittal (x),
+  **green** coronal (y), **blue** axial (z). A red line in a view is where the
+  sagittal slice cuts it.
 - **Layers** (right): one entry per volume, top of the list drawn on top,
   with two tabs:
   - **Display**: colormap, LUT (label maps), window min/max, opacity,
@@ -100,6 +104,7 @@ Preferences are remembered per user (QSettings) and survive upgrades;
 ### ROIs: choose which labels are shown
 
 <p align="center"><img src="https://raw.githubusercontent.com/rdneuro/neuroviewer/main/docs/screenshot.png" width="860" alt="The ROIs tab with the deep nuclei shown as surfaces"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/rdneuro/neuroviewer/main/docs/screenshot_light.png" width="860" alt="The same window in the light theme"></p>
 
 The **ROIs** tab lists the labels present in the active label map. Whatever
 is unchecked disappears from the 2D views, the 3D slices, the volume
@@ -378,4 +383,7 @@ See [RELEASING.md](https://github.com/rdneuro/neuroviewer/blob/main/RELEASING.md
 
 MIT. See [LICENSE](https://github.com/rdneuro/neuroviewer/blob/main/LICENSE). Neuroviewer depends on PySide6 (LGPLv3), VTK
 (BSD), vedo (MIT), nibabel (MIT) and matplotlib (PSF-based); the AppImage
-redistributes them under their own licenses.
+redistributes them under their own licenses. The interface ships the font
+Atkinson Hyperlegible Next (SIL Open Font License) and outlines of the ICBM 152
+average brain (Copyright (C) 1993-2004 Louis Collins, McConnell Brain Imaging
+Centre, Montreal Neurological Institute, McGill University).

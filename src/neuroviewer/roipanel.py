@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import luts
+from . import icons, luts
 
 _CHECKED = QtCore.Qt.CheckState.Checked
 _UNCHECKED = QtCore.Qt.CheckState.Unchecked
@@ -57,9 +57,7 @@ class LabelTree(QtWidgets.QTreeWidget):
 
 
 def _swatch(rgb):
-    pix = QtGui.QPixmap(12, 12)
-    pix.fill(QtGui.QColor(*rgb))
-    return QtGui.QIcon(pix)
+    return icons.strip([rgb], 12, 12)
 
 
 class RoiPanel(QtWidgets.QWidget):
@@ -82,23 +80,29 @@ class RoiPanel(QtWidgets.QWidget):
         self._debounce.timeout.connect(self._commit)
 
         v = QtWidgets.QVBoxLayout(self)
-        v.setContentsMargins(2, 4, 2, 2)
+        v.setContentsMargins(8, 8, 8, 8)
+        v.setSpacing(6)
         self.info = QtWidgets.QLabel("Select a label layer (colormap 'lut').")
+        self.info.setObjectName("muted")
         self.info.setWordWrap(True)
         v.addWidget(self.info)
 
         self.filter = QtWidgets.QLineEdit()
-        self.filter.setPlaceholderText("Filter by name or ID (e.g. hippo, 17)")
+        self.filter.setPlaceholderText("Filter by name or ID: hippo, 17")
         self.filter.setClearButtonEnabled(True)
+        self.filter.addAction(icons.bind(QtGui.QAction(self), "search"),
+                              QtWidgets.QLineEdit.ActionPosition.LeadingPosition)
         self.filter.textChanged.connect(self._apply_filter)
         v.addWidget(self.filter)
 
         self.tree = LabelTree()
         self.tree.setColumnCount(3)
-        self.tree.setHeaderLabels(["ID", "Name", "Volume (mm3)"])
+        self.tree.setHeaderLabels(["ID", "Name", "mm\u00b3"])
+        self.tree.headerItem().setToolTip(2, "Volume in the space of the image")
+        self.tree.headerItem().setTextAlignment(2, QtCore.Qt.AlignmentFlag.AlignRight
+                                                | QtCore.Qt.AlignmentFlag.AlignVCenter)
         self.tree.setRootIsDecorated(False)
         self.tree.setUniformRowHeights(True)
-        self.tree.setAlternatingRowColors(True)
         self.tree.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.setSortingEnabled(True)
         self.tree.sortByColumn(0, QtCore.Qt.SortOrder.AscendingOrder)
@@ -112,54 +116,43 @@ class RoiPanel(QtWidgets.QWidget):
         self.tree.customContextMenuRequested.connect(self._context_menu)
         v.addWidget(self.tree, 1)
 
-        row = QtWidgets.QHBoxLayout()
-        for text, tip, fn in (("All", "Show every listed ROI", lambda: self._set_listed(True)),
-                              ("None", "Hide every listed ROI", lambda: self._set_listed(False)),
-                              ("Invert", "Invert the listed ROIs", self._invert_listed)):
-            b = QtWidgets.QPushButton(text)
-            b.setToolTip(tip)
-            b.clicked.connect(fn)
-            row.addWidget(b)
-        v.addLayout(row)
-        row = QtWidgets.QHBoxLayout()
-        b = QtWidgets.QPushButton("Show selected")
-        b.setToolTip("Check the highlighted rows (Space toggles them)")
-        b.clicked.connect(lambda: self._set_selected(True))
-        row.addWidget(b)
-        b = QtWidgets.QPushButton("Hide selected")
-        b.clicked.connect(lambda: self._set_selected(False))
-        row.addWidget(b)
+        def buttons(*choices, quiet=True):
+            row = QtWidgets.QHBoxLayout()
+            row.setSpacing(2 if quiet else 6)
+            for text, tip, fn in choices:
+                b = QtWidgets.QPushButton(text)
+                if quiet:
+                    b.setObjectName("quiet")
+                b.setToolTip(tip)
+                b.clicked.connect(fn)
+                row.addWidget(b)
+            return row
+
+        # what is listed on the left, what is selected on the right
+        row = buttons(("All", "Show every listed ROI", lambda: self._set_listed(True)),
+                      ("None", "Hide every listed ROI", lambda: self._set_listed(False)),
+                      ("Invert", "Invert the listed ROIs", self._invert_listed))
+        row.addStretch(1)
+        row.addLayout(buttons(
+            ("Show selected", "Check the highlighted rows (Space toggles them)", lambda: self._set_selected(True)),
+            ("Hide selected", "Uncheck the highlighted rows", lambda: self._set_selected(False))))
         v.addLayout(row)
 
-        box = QtWidgets.QGroupBox("By ID")
-        bl = QtWidgets.QVBoxLayout(box)
-        bl.setContentsMargins(4, 4, 4, 4)
         self.ids_edit = QtWidgets.QLineEdit()
-        self.ids_edit.setPlaceholderText("17 53  or  1000-1035  (Enter = show only)")
+        self.ids_edit.setPlaceholderText("IDs: 17 53 or 1000-1035")
+        self.ids_edit.setToolTip("Numbers and ranges of labels. Enter shows only these.")
         self.ids_edit.returnPressed.connect(lambda: self._apply_ids("only"))
-        bl.addWidget(self.ids_edit)
-        row = QtWidgets.QHBoxLayout()
-        for text, mode, tip in (("Show only", "only", "Show exactly these IDs"),
-                                ("Add", "add", "Also show these IDs"),
-                                ("Hide", "hide", "Hide these IDs")):
-            b = QtWidgets.QPushButton(text)
-            b.setToolTip(tip)
-            b.clicked.connect(lambda checked=False, m=mode: self._apply_ids(m))
-            row.addWidget(b)
-        bl.addLayout(row)
-        row = QtWidgets.QHBoxLayout()
-        b = QtWidgets.QPushButton("Copy set")
-        b.setToolTip("Remember the shown IDs (also copied to the clipboard as text)")
-        b.clicked.connect(self._copy_set)
-        row.addWidget(b)
-        b = QtWidgets.QPushButton("Paste set")
-        b.setToolTip("Show only the copied IDs in this volume")
-        b.clicked.connect(self._paste_set)
-        row.addWidget(b)
-        bl.addLayout(row)
-        v.addWidget(box)
+        v.addWidget(self.ids_edit)
+        row = buttons(("Only", "Show exactly these IDs", lambda: self._apply_ids("only")),
+                      ("Add", "Also show these IDs", lambda: self._apply_ids("add")),
+                      ("Hide", "Hide these IDs", lambda: self._apply_ids("hide")))
+        row.addStretch(1)
+        row.addLayout(buttons(
+            ("Copy set", "Remember the shown IDs (also copied to the clipboard as text)", self._copy_set),
+            ("Paste set", "Show only the copied IDs in this volume", self._paste_set)))
+        v.addLayout(row)
 
-        self.chk_surf = QtWidgets.QCheckBox("Render shown ROIs as 3D surfaces")
+        self.chk_surf = QtWidgets.QCheckBox("Shown ROIs as 3D surfaces")
         self.chk_surf.setToolTip("Organic surfaces of the shown ROIs in the 3D view "
                                  "(smoothing / inflate: Preferences > 3D surfaces)")
         self.chk_surf.toggled.connect(self.surfacesToggled.emit)
@@ -238,7 +231,7 @@ class RoiPanel(QtWidgets.QWidget):
         else:
             n = len(L.label_info)
             shown = n - len([x for x in L.hidden_labels if x in L.label_info])
-            self.info.setText(f"{L.name} | LUT: {L.lut.name}\n{shown} of {n} ROIs shown")
+            self.info.setText(f"{shown} of {n} ROIs shown, names from {L.lut.name}")
 
     # ------------------------------------------------------------ editing
     def _listed(self):

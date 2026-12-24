@@ -11,6 +11,7 @@ panels and the three planes drawn in the 3D panel.
 """
 from __future__ import annotations
 
+import os
 import time
 
 import numpy as np
@@ -27,6 +28,8 @@ from . import surfaces
 
 AXIS_NAMES = {0: "sagittal", 1: "coronal", 2: "axial"}
 NAME_TO_AXIS = {v: k for k, v in AXIS_NAMES.items()}
+_FONT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources", "fonts",
+                     "AtkinsonHyperlegibleNext-SemiBold.ttf")
 
 
 def inplane_axes(axis):
@@ -380,12 +383,15 @@ def set_interpolation(image_actor, mode):
 
 
 class Crosshair:
-    """Two line actors crossing at the cursor inside one plane."""
+    """Two line actors crossing at the cursor inside one plane.
 
-    def __init__(self, color, width):
+    `colors` belong to the lines along `inplane_axes(axis)[0]` and `[1]`.
+    """
+
+    def __init__(self, colors, width):
         self.sources = [vtkLineSource(), vtkLineSource()]
         self.actors = []
-        for src in self.sources:
+        for src, color in zip(self.sources, colors):
             mapper = vtkPolyDataMapper()
             mapper.SetInputConnection(src.GetOutputPort())
             act = vtkActor()
@@ -420,7 +426,11 @@ def text_actor(text="", size=None, color=None, bold=False):
     prop.SetFontSize(size or config.TEXT_SIZE)
     prop.SetColor(*(color or config.TEXT_COLOR))
     prop.SetBold(bool(bold))
-    prop.SetFontFamilyToArial()
+    if os.path.isfile(_FONT):
+        prop.SetFontFamily(4)              # VTK_FONT_FILE
+        prop.SetFontFile(_FONT)
+    else:
+        prop.SetFontFamilyToArial()
     prop.ShadowOn()
     t.GetPositionCoordinate().SetCoordinateSystemToNormalizedViewport()
     return t

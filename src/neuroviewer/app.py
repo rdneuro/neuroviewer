@@ -20,6 +20,7 @@ The 0.3 features live in features.py (mixed into MainWindow).
 from __future__ import annotations
 
 import fnmatch
+import html
 import os
 import sys
 import time
@@ -120,6 +121,7 @@ from matplotlib.figure import Figure  # noqa: E402
 
 from . import __version__  # noqa: E402
 from . import config  # noqa: E402
+from . import icons  # noqa: E402
 from . import loaders  # noqa: E402
 from . import luts  # noqa: E402
 from . import prefs as prefs_mod  # noqa: E402
@@ -130,6 +132,7 @@ from . import tools  # noqa: E402
 from . import views  # noqa: E402
 from .features import FeaturesMixin  # noqa: E402
 from .roipanel import RoiPanel  # noqa: E402
+from .welcome import WelcomePage  # noqa: E402
 
 import vedo  # noqa: E402
 from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray  # noqa: E402
@@ -314,6 +317,49 @@ class SceneItem:
 
 
 # =========================================================================
+# small widgets
+# =========================================================================
+def icon_button(name, tip, slot, text=""):
+    """A flat button with an icon, and the tip that explains it."""
+    b = QtWidgets.QToolButton(text=text)
+    icons.bind(b, name)
+    if text:
+        b.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+    b.setToolTip(tip)
+    b.setAccessibleName(text or tip)
+    b.clicked.connect(slot)
+    return b
+
+
+def segment(parent, choices, slot):
+    """Buttons joined in one box, one of them active. choices: (key, text, icon, tip)."""
+    box = QtWidgets.QWidget(parent)
+    box.setObjectName("segment")
+    box.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground)
+    row = QtWidgets.QHBoxLayout(box)
+    row.setContentsMargins(1, 0, 1, 0)
+    row.setSpacing(0)
+    group = QtWidgets.QButtonGroup(box)
+    buttons = {}
+    for key, text, picture, tip in choices:
+        b = QtWidgets.QToolButton(text=text)
+        if isinstance(picture, str):
+            icons.bind(b, picture)
+        elif picture is not None:
+            b.setIcon(picture)
+        if text and picture is not None:
+            b.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        b.setCheckable(True)
+        b.setToolTip(tip)
+        b.setAccessibleName(text or tip)
+        b.clicked.connect(lambda checked=False, k=key: slot(k))
+        group.addButton(b)
+        row.addWidget(b)
+        buttons[key] = b
+    return box, buttons
+
+
+# =========================================================================
 # dialogs
 # =========================================================================
 class SurfaceDialog(QtWidgets.QDialog):
@@ -350,7 +396,10 @@ class SurfaceDialog(QtWidgets.QDialog):
         buttons = QtWidgets.QDialogButtonBox()
         b_apply = buttons.addButton("Apply", QtWidgets.QDialogButtonBox.ButtonRole.ApplyRole)
         b_reset = buttons.addButton("Defaults", QtWidgets.QDialogButtonBox.ButtonRole.ResetRole)
-        buttons.addButton(QtWidgets.QDialogButtonBox.StandardButton.Close)
+        b_close = buttons.addButton(QtWidgets.QDialogButtonBox.StandardButton.Close)
+        for b in (b_reset, b_close):
+            b.setAutoDefault(False)
+        b_apply.setDefault(True)
         b_apply.clicked.connect(self._apply)
         b_reset.clicked.connect(self._defaults)
         buttons.rejected.connect(self.close)
@@ -427,15 +476,43 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
     # UI construction
     # =====================================================================
     def _build_views(self):
-        central = QtWidgets.QWidget(self)
-        self.setCentralWidget(central)
+        self.setAcceptDrops(True)
+        self.pages = QtWidgets.QStackedWidget(self)
+        self.setCentralWidget(self.pages)
+        self.welcome = WelcomePage()
+        self.welcome.openRequested.connect(self.open_dialog)
+        central = QtWidgets.QWidget()
+        central.setObjectName("views")
+        self.pages.addWidget(self.welcome)
+        self.pages.addWidget(central)
         self.view_grid = QtWidgets.QGridLayout(central)
-        self.view_grid.setContentsMargins(2, 2, 2, 2)
+        self.view_grid.setContentsMargins(0, 0, 0, 0)
         self.view_grid.setSpacing(3)
         self.panels = {"3d": views.View3DPanel(self, central)}
         for axis in (0, 1, 2):
             p = views.Slice2DPanel(axis, self, central)
             self.panels[p.key] = p
+
+    def _update_page(self):
+        """The views as soon as there is something to see, the welcome page otherwise."""
+        page = 1 if self.grid is not None or self.scene else 0
+        if self.pages.currentIndex() != page:
+            self.pages.setCurrentIndex(page)
+            if page:
+                self.apply_layout()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        for url in event.mimeData().urls():
+            path = url.toLocalFile()
+            if os.path.isdir(path):
+                self.set_root(path)
+            elif path:
+                self.open_path(path)
+        event.acceptProposedAction()
 
     def _act(self, menu, text, slot=None, shortcut=None, checkable=False, checked=False,
              tip=None, group=None):
@@ -562,57 +639,76 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         tb = self.addToolBar("Main")
         tb.setObjectName("main_toolbar")
         tb.setMovable(False)
+        tb.setIconSize(QtCore.QSize(20, 20))
+        tb.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.act_open.setIconText("Open")
+        icons.bind(self.act_open, "open")
         tb.addAction(self.act_open)
         tb.addSeparator()
-        tb.addWidget(QtWidgets.QLabel(" Layout "))
-        self.layout_combo = QtWidgets.QComboBox()
-        self.layout_combo.addItems(["1+3", "2x2", "1x1"])
-        self.layout_combo.setCurrentText(self.layout_mode)
-        self.layout_combo.currentTextChanged.connect(self.set_layout)
-        tb.addWidget(self.layout_combo)
-        tb.addWidget(QtWidgets.QLabel("  Main "))
-        for i, (key, label) in enumerate((("3d", "3D"), ("sagittal", "Sag"),
-                                          ("coronal", "Cor"), ("axial", "Ax"))):
-            a = self._act(None, label, lambda c=False, k=key: self.promote_view(k),
-                          tip=f"Show {key} in the main position (Ctrl+{i + 1})")
-            tb.addAction(a)
+        box, self.layout_buttons = segment(tb, (
+            ("1+3", "", "layout_1+3", "One large view and three small ones"),
+            ("2x2", "", "layout_2x2", "Four equal views"),
+            ("1x1", "", "layout_1x1", "Only the main view")), self.set_layout)
+        self.layout_buttons[self.layout_mode].setChecked(True)
+        tb.addWidget(box)
+        gap = QtWidgets.QWidget()
+        gap.setFixedWidth(6)
+        tb.addWidget(gap)
+        box, self.view_buttons = segment(tb, [
+            (key, label, None, f"{name} in the main position (Ctrl+{i + 1})") for i, (key, label, name) in enumerate((
+                ("3d", "3D", "3D view"), ("sagittal", "Sag", "Sagittal view"),
+                ("coronal", "Cor", "Coronal view"), ("axial", "Ax", "Axial view")))], self.promote_view)
+        for key in slicing.AXIS_NAMES.values():
+            self.view_buttons[key].setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._color_view_buttons()
+        tb.addWidget(box)
         tb.addSeparator()
         self.act_cursor = self._act(None, "Cursor", self._toggle_cursor, checkable=True,
                                     checked=self.prefs.crosshair_2d or self.prefs.cursor_3d,
                                     tip="Crosshair in 2D and cursor sphere in 3D")
-        tb.addAction(self.act_cursor)
-        tb.addAction(self.act_clean)
-        tb.addAction(self.act_draw)
-        tb.addSeparator()
-        a = self._act(None, "Reset", self.reset_views, tip="Reset all views (Ctrl+R)")
-        tb.addAction(a)
-        tb.addAction(self.act_shot)
-        tb.addSeparator()
-        tb.addWidget(QtWidgets.QLabel(" Go to RAS "))
+        for act, name in ((self.act_cursor, "cursor"), (self.act_clean, "clean"), (self.act_draw, "draw")):
+            icons.bind(act, name)
+            tb.addAction(act)
+        spring = QtWidgets.QWidget()
+        spring.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred)
+        tb.addWidget(spring)
         self.goto_edit = QtWidgets.QLineEdit()
-        self.goto_edit.setPlaceholderText("x y z (mm)")
-        self.goto_edit.setFixedWidth(150)
+        self.goto_edit.setPlaceholderText("Go to x y z (mm)")
+        self.goto_edit.setToolTip("Move the cursor to these RAS coordinates and press Enter (Ctrl+G)")
+        self.goto_edit.setFixedWidth(168)
+        self.goto_edit.addAction(icons.bind(QtGui.QAction(self), "target"),
+                                 QtWidgets.QLineEdit.ActionPosition.LeadingPosition)
         self.goto_edit.returnPressed.connect(self._goto)
         tb.addWidget(self.goto_edit)
+        tb.addSeparator()
+        act = icons.bind(self._act(None, "Reset", self.reset_views, tip="Fit all views again (Ctrl+R)"), "reset")
+        tb.addAction(act)
+        tb.widgetForAction(act).setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonIconOnly)
+        icons.bind(self.act_shot, "camera")
+        tb.addAction(self.act_shot)
+        tb.widgetForAction(self.act_shot).setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonIconOnly)
+
+    def _color_view_buttons(self):
+        for axis, color in enumerate(themes.get()["planes"]):
+            self.view_buttons[slicing.AXIS_NAMES[axis]].setIcon(icons.dot(color))
 
     def _build_file_dock(self):
         dock = QtWidgets.QDockWidget("Files", self)
         dock.setObjectName("files")
         w = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(w)
-        v.setContentsMargins(4, 4, 4, 4)
-
+        v.setContentsMargins(8, 8, 8, 8)
+        v.setSpacing(6)
         row = QtWidgets.QHBoxLayout()
+        row.setSpacing(2)
         self.root_edit = QtWidgets.QLineEdit()
+        self.root_edit.setToolTip("Root folder of the tree and of the search")
         self.root_edit.returnPressed.connect(lambda: self.set_root(self.root_edit.text()))
-        b_browse = QtWidgets.QToolButton(text="...")
-        b_browse.setToolTip("Choose the root folder")
-        b_browse.clicked.connect(self._browse_root)
-        b_up = QtWidgets.QToolButton(text="Up")
-        b_up.clicked.connect(lambda: self.set_root(os.path.dirname(self.root_edit.text().rstrip(os.sep)) or os.sep))
         row.addWidget(self.root_edit, 1)
-        row.addWidget(b_browse)
-        row.addWidget(b_up)
+        row.addSpacing(4)
+        row.addWidget(icon_button("browse", "Choose the root folder", self._browse_root))
+        row.addWidget(icon_button("parent", "Folder above", lambda: self.set_root(
+            os.path.dirname(self.root_edit.text().rstrip(os.sep)) or os.sep)))
         v.addLayout(row)
 
         self.fs_model = QtWidgets.QFileSystemModel(self)
@@ -631,24 +727,23 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         self.tree.setToolTip("Double click a file to open it")
         v.addWidget(self.tree, 3)
 
-        v.addWidget(QtWidgets.QLabel("Recursive search under the root folder"))
         row2 = QtWidgets.QHBoxLayout()
+        row2.setSpacing(2)
         self.search_edit = QtWidgets.QLineEdit()
-        self.search_edit.setPlaceholderText("name filter, e.g. aseg or *T1*.nii.gz (blank = all)")
+        self.search_edit.setPlaceholderText("Search all subfolders: aseg, *T1*.nii.gz")
+        self.search_edit.setToolTip("Part of the name, or a pattern with * and ?; empty lists every image")
         self.search_edit.returnPressed.connect(self.start_search)
-        b_search = QtWidgets.QPushButton("Search")
-        b_search.clicked.connect(self.start_search)
-        b_stop = QtWidgets.QPushButton("Stop")
-        b_stop.clicked.connect(self.stop_search)
         row2.addWidget(self.search_edit, 1)
-        row2.addWidget(b_search)
-        row2.addWidget(b_stop)
+        row2.addSpacing(4)
+        row2.addWidget(icon_button("search", "Search under the root folder", self.start_search))
+        row2.addWidget(icon_button("stop", "Stop the search", self.stop_search))
         v.addLayout(row2)
         self.search_list = QtWidgets.QListWidget()
         self.search_list.itemDoubleClicked.connect(
             lambda it: self.open_path(it.data(QtCore.Qt.ItemDataRole.UserRole)))
         v.addWidget(self.search_list, 2)
         self.search_info = QtWidgets.QLabel("")
+        self.search_info.setObjectName("muted")
         self.search_info.setWordWrap(True)
         v.addWidget(self.search_info)
 
@@ -662,31 +757,41 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         dock = QtWidgets.QDockWidget("Layers", self)
         dock.setObjectName("layers")
         split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        split.setObjectName("dockBody")
 
+        split.setChildrenCollapsible(False)
         top = QtWidgets.QWidget()
         tv = QtWidgets.QVBoxLayout(top)
-        tv.setContentsMargins(4, 4, 4, 0)
+        tv.setContentsMargins(8, 8, 8, 4)
+        tv.setSpacing(4)
         self.layer_list = QtWidgets.QListWidget()
         self.layer_list.setToolTip("Top of the list is drawn on top. Checkbox = visible.")
+        self.layer_list.setIconSize(QtCore.QSize(34, 12))
         self.layer_list.itemChanged.connect(self._layer_item_changed)
         self.layer_list.currentRowChanged.connect(self._layer_selected)
         tv.addWidget(self.layer_list, 1)
         row = QtWidgets.QHBoxLayout()
-        for text, fn in (("Up", lambda: self._move_layer(+1)), ("Down", lambda: self._move_layer(-1)),
-                         ("Remove", self._remove_layer)):
-            b = QtWidgets.QPushButton(text)
-            b.clicked.connect(fn)
-            row.addWidget(b)
+        row.setSpacing(2)
+        row.addWidget(icon_button("up", "Draw this layer above the next one", lambda: self._move_layer(+1)))
+        row.addWidget(icon_button("down", "Draw this layer below the next one", lambda: self._move_layer(-1)))
+        row.addStretch(1)
+        row.addWidget(icon_button("remove", "Remove this layer from the window (the file stays)", self._remove_layer))
         tv.addLayout(row)
         split.addWidget(top)
 
         self.layer_tabs = QtWidgets.QTabWidget()
+        self.layer_tabs.setDocumentMode(True)
         # ---------------------------------------------- Display tab
         disp = QtWidgets.QWidget()
         form = QtWidgets.QFormLayout(disp)
-        form.setContentsMargins(4, 6, 4, 4)
+        form.setContentsMargins(8, 10, 8, 8)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(9)
+        self.display_form = form
         self.cmap_combo = QtWidgets.QComboBox()
-        self.cmap_combo.addItems(config.COLORMAPS)
+        self.cmap_combo.setIconSize(QtCore.QSize(34, 12))
+        for name in config.COLORMAPS:
+            self.cmap_combo.addItem(self._cmap_icon(name), name)
         self.cmap_combo.setToolTip("'lut' shows the layer as a label map")
         self.cmap_combo.currentTextChanged.connect(self._prop_changed)
         form.addRow("Colormap", self.cmap_combo)
@@ -694,9 +799,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         self.lut_combo = QtWidgets.QComboBox()
         self.lut_combo.setToolTip("Colour table of this label layer")
         self.lut_combo.currentTextChanged.connect(self._lut_changed)
-        b_lut = QtWidgets.QToolButton(text="Load...")
-        b_lut.setToolTip("Load a LUT file and use it for this layer")
-        b_lut.clicked.connect(self.load_lut_dialog)
+        b_lut = icon_button("browse", "Load a LUT file and use it for this layer", self.load_lut_dialog)
         lrow.addWidget(self.lut_combo, 1)
         lrow.addWidget(b_lut)
         self.lut_row = QtWidgets.QWidget()
@@ -705,17 +808,25 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         form.addRow("LUT", self.lut_row)
         self.vmin_spin = self._make_spin()
         self.vmax_spin = self._make_spin()
-        form.addRow("Min", self.vmin_spin)
-        form.addRow("Max", self.vmax_spin)
-        self.b_auto = QtWidgets.QPushButton("Auto window (percentiles)")
-        self.b_auto.clicked.connect(self._auto_window)
-        form.addRow("", self.b_auto)
+        self.vmin_spin.setToolTip("Value shown with the first colour")
+        self.vmax_spin.setToolTip("Value shown with the last colour")
+        self.b_auto = icon_button("auto", "Window from the percentiles of the image", self._auto_window)
+        self.window_row = QtWidgets.QWidget()
+        wrow = QtWidgets.QHBoxLayout(self.window_row)
+        wrow.setContentsMargins(0, 0, 0, 0)
+        wrow.setSpacing(6)
+        wrow.addWidget(self.vmin_spin, 1)
+        wrow.addWidget(QtWidgets.QLabel("to"))
+        wrow.addWidget(self.vmax_spin, 1)
+        wrow.addWidget(self.b_auto)
+        form.addRow("Window", self.window_row)
         orow = QtWidgets.QHBoxLayout()
         self.opacity_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.opacity_slider.setRange(0, 100)
         self.opacity_slider.valueChanged.connect(self._prop_changed)
         self.opacity_label = QtWidgets.QLabel("1.00")
-        self.opacity_label.setFixedWidth(36)
+        self.opacity_label.setFixedWidth(38)
+        self.opacity_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
         orow.addWidget(self.opacity_slider, 1)
         orow.addWidget(self.opacity_label)
         form.addRow("Opacity", orow)
@@ -730,6 +841,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         self.frame_spin.valueChanged.connect(self._prop_changed)
         form.addRow("Frame", self.frame_spin)
         self.layer_info = QtWidgets.QLabel("")
+        self.layer_info.setObjectName("muted")
         self.layer_info.setWordWrap(True)
         self.layer_info.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
         form.addRow(self.layer_info)
@@ -757,6 +869,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         s.setRange(-1e12, 1e12)
         s.setDecimals(config.SPIN_DECIMALS)
         s.setKeyboardTracking(False)
+        s.setMinimumWidth(70)
         s.valueChanged.connect(self._prop_changed)
         return s
 
@@ -765,43 +878,41 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         dock.setObjectName("scene")
         w = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(w)
-        v.setContentsMargins(4, 4, 4, 4)
+        v.setContentsMargins(8, 10, 8, 8)
+        v.setSpacing(8)
         self.chk_vr = QtWidgets.QCheckBox("Volume rendering of the active layer")
         self.chk_vr.toggled.connect(lambda f: self._update_vr())
         v.addWidget(self.chk_vr)
-        hint = QtWidgets.QLabel("Slices, box and cursor: Preferences > Viewer options or "
-                                "Clean 3D (Ctrl+K). Tools: Tools menu.")
-        hint.setWordWrap(True)
-        v.addWidget(hint)
-        v.addWidget(QtWidgets.QLabel("Objects (checkbox = visible)"))
         self.scene_list = QtWidgets.QListWidget()
+        self.scene_list.setToolTip("Surfaces, streamlines and other objects of the 3D view. Checkbox = visible.")
         self.scene_list.itemChanged.connect(self._scene_item_changed)
         self.scene_list.currentRowChanged.connect(self._scene_row_changed)
         v.addWidget(self.scene_list, 1)
-        row = QtWidgets.QHBoxLayout()
-        b_load = QtWidgets.QPushButton("Load surface/tracts...")
-        b_load.clicked.connect(self._load_scene_file)
-        b_color = QtWidgets.QPushButton("Color...")
-        b_color.clicked.connect(self._color_scene_item)
-        row.addWidget(b_load)
-        row.addWidget(b_color)
-        v.addLayout(row)
         row2 = QtWidgets.QHBoxLayout()
         row2.addWidget(QtWidgets.QLabel("Opacity"))
         self.scene_opacity = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.scene_opacity.setRange(0, 100)
         self.scene_opacity.setValue(100)
         self.scene_opacity.valueChanged.connect(self._opacity_scene_item)
+        row2.addSpacing(6)
         row2.addWidget(self.scene_opacity, 1)
         v.addLayout(row2)
-        row3 = QtWidgets.QHBoxLayout()
-        b_rm = QtWidgets.QPushButton("Remove")
-        b_rm.clicked.connect(self._remove_scene_item)
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(2)
+        row.addWidget(icon_button("open", "Load surfaces or streamlines", self._load_scene_file, "Load..."))
+        row.addWidget(icon_button("color", "Colour of the selected object", self._color_scene_item, "Colour..."))
+        row.addStretch(1)
+        row.addWidget(icon_button("remove", "Remove the selected object", self._remove_scene_item))
         b_clear = QtWidgets.QPushButton("Clear all")
+        b_clear.setObjectName("quiet")
         b_clear.clicked.connect(self._clear_scene)
-        row3.addWidget(b_rm)
-        row3.addWidget(b_clear)
-        v.addLayout(row3)
+        row.addWidget(b_clear)
+        v.addLayout(row)
+        hint = QtWidgets.QLabel("Clean 3D (Ctrl+K) leaves only these objects in the view. "
+                                "The Tools menu makes new ones from the active layer.")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        v.addWidget(hint)
         dock.setWidget(w)
         self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, dock)
         self.tabifyDockWidget(self.layer_dock, dock)
@@ -812,7 +923,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         dock = QtWidgets.QDockWidget("Time course", self)
         dock.setObjectName("timecourse")
         t = themes.get(self.prefs.theme)
-        self.tc_fig = Figure(figsize=(8, 1.9), facecolor=t["plot_bg"])
+        self.tc_fig = Figure(figsize=(8, 1.9), facecolor=t["panel"])
         self.tc_ax = self.tc_fig.add_subplot(111)
         self.tc_canvas = FigureCanvasQTAgg(self.tc_fig)
         self.tc_canvas.setMinimumHeight(120)
@@ -828,12 +939,14 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
 
     def _build_statusbar(self):
         sb = self.statusBar()
-        self.status_label = QtWidgets.QLabel("Open a volume (double click in the Files panel).")
+        sb.setContentsMargins(6, 1, 0, 1)
+        self.status_label = QtWidgets.QLabel()
         self.status_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
         sb.addWidget(self.status_label, 1)
         self.busy_bar = QtWidgets.QProgressBar()
         self.busy_bar.setRange(0, 0)
-        self.busy_bar.setFixedWidth(140)
+        self.busy_bar.setTextVisible(False)
+        self.busy_bar.setFixedWidth(120)
         self.busy_bar.setVisible(False)
         sb.addPermanentWidget(self.busy_bar)
 
@@ -863,7 +976,9 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         themes.apply(QtWidgets.QApplication.instance(), name)
         for p in self.panels.values():
             p.apply_theme()
-        self.tc_fig.set_facecolor(themes.get()["plot_bg"])
+        self.welcome.apply_theme()
+        self._color_view_buttons()
+        self.tc_fig.set_facecolor(themes.get()["panel"])
         self._update_readouts()
         self._save_prefs()
         self.render_all()
@@ -1009,10 +1124,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
     # =====================================================================
     def set_layout(self, mode):
         self.layout_mode = mode
-        if self.layout_combo.currentText() != mode:
-            self.layout_combo.blockSignals(True)
-            self.layout_combo.setCurrentText(mode)
-            self.layout_combo.blockSignals(False)
+        self.layout_buttons[mode].setChecked(True)
         act = self.layout_actions.get(mode)
         if act is not None and not act.isChecked():
             act.setChecked(True)
@@ -1055,6 +1167,8 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         for k, p in self.panels.items():
             p.setVisible(k in visible)
             p.set_highlight(k == self.main_key)
+        if hasattr(self, "view_buttons"):
+            self.view_buttons[self.main_key].setChecked(True)
         QtCore.QTimer.singleShot(60, self._after_relayout)
 
     def _after_relayout(self):
@@ -1258,6 +1372,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
             self.grid_layer = None
             for p in self.panels.values():
                 p.clear_scene()
+            self._update_page()
             self.render_all()
             return
         self.grid_layer = layer
@@ -1270,6 +1385,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         self.panels["3d"].set_scene(self.planes, self.grid)
         for axis in (0, 1, 2):
             self.panels[slicing.AXIS_NAMES[axis]].set_scene(self.planes[axis], self.grid)
+        self._update_page()
         self._apply_view_prefs(render=False)
 
     def _refresh_layer_list(self):
@@ -1282,12 +1398,27 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
             item.setCheckState(QtCore.Qt.CheckState.Checked if layer.visible
                                else QtCore.Qt.CheckState.Unchecked)
             item.setToolTip(layer.path)
+            item.setIcon(self._layer_icon(layer))
             self.layer_list.addItem(item)
             if layer is self.active:
                 current_row = row
         self.layer_list.setCurrentRow(current_row)
         self.layer_list.blockSignals(False)
         self._populate_props()
+
+    @staticmethod
+    def _cmap_icon(name):
+        """Sample of a colormap; label tables get a few colours of the FreeSurfer kind."""
+        if name == "lut":
+            return icons.strip([(120, 18, 134), (0, 118, 14), (122, 186, 220), (236, 13, 176), (220, 216, 20)])
+        return icons.strip(slicing.cmap_table(name)[::8] * 255)
+
+    def _layer_icon(self, layer):
+        if layer.cmap != "lut" or not layer.label_info:
+            return self._cmap_icon(layer.cmap)
+        shown = [lab for lab in layer.visible_labels() if lab] or [0]
+        some = shown[:: max(len(shown) // 6, 1)][:6]
+        return icons.strip([layer.lut.rgb255(lab) for lab in some])
 
     def _layer_at_row(self, row):
         if row < 0 or row >= len(self.layers):
@@ -1395,18 +1526,34 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
             self.frame_spin.setRange(0, layer.n_frames - 1)
             self.frame_spin.setValue(layer.frame)
             self.frame_spin.setEnabled(layer.n_frames > 1)
+            self._sync_display_tab(layer)
             self.layer_info.setText(layer.info_text())
             self.roi_panel.set_layer(layer)
         finally:
             for wdg in widgets:
                 wdg.blockSignals(False)
 
+    def _sync_display_tab(self, layer):
+        """Only the controls that mean something for this layer, and its sample in the list."""
+        is_lut = layer.cmap == "lut"
+        form = self.display_form
+        form.setRowVisible(self.lut_row, is_lut)
+        form.setRowVisible(self.outline_chk, is_lut)
+        form.setRowVisible(self.window_row, not is_lut)
+        form.setRowVisible(self.clear_chk, not is_lut)
+        form.setRowVisible(self.frame_spin, layer.n_frames > 1)
+        item = self.layer_list.item(len(self.layers) - 1 - self.layers.index(layer))
+        if item is not None:
+            self.layer_list.blockSignals(True)
+            item.setIcon(self._layer_icon(layer))
+            self.layer_list.blockSignals(False)
+
     def _prop_changed(self, *_):
         layer = self.active
         if layer is None:
             return
         was_lut = layer.cmap == "lut"
-        layer.cmap = self.cmap_combo.currentText()
+        old_cmap, layer.cmap = layer.cmap, self.cmap_combo.currentText()
         if self.sender() is self.vmin_spin:            # the boxes round: only what was typed counts
             layer.vmin = float(self.vmin_spin.value())
         elif self.sender() is self.vmax_spin:
@@ -1428,6 +1575,8 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
                 self._remove_roi_item(layer)
                 layer.show_surfaces = False
             self._populate_props()
+        elif layer.cmap != old_cmap:
+            self._sync_display_tab(layer)
         if layer.frame != old_frame and layer.n_frames > 1 and self.tc_dock.isVisible():
             self._update_readouts()
         self.refresh(force=True)
@@ -1454,6 +1603,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         layer = self.active
         if layer is None:
             return
+        self._sync_display_tab(layer)
         self.refresh(force=True)
         if self.chk_vr.isChecked():
             self._update_vr()
@@ -1577,24 +1727,28 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         self._update_readouts()
 
     def _update_readouts(self):
+        t = themes.get()
+        muted = f"<span style='color:{t['muted']}'>"
         if self.grid is None:
-            self.status_label.setText("Open a volume (double click in the Files panel).")
+            self.status_label.setText(f"{muted}No image open</span>")
             self._draw_timecourse(None, None)
             return
-        x, y, z = self.cursor
-        parts = [f"RAS ({x:.1f}, {y:.1f}, {z:.1f}) mm"]
+        place = "&nbsp; ".join(f"<span style='color:{color}'>{value:.1f}</span>"
+                               for color, value in zip(t["planes"], self.cursor))
+        parts = [f"{muted}RAS</span>&nbsp; {place}&nbsp; {muted}mm</span>"]
         for layer in reversed(self.layers):
             if not layer.visible:
                 continue
             val, ijk = slicing.value_at(layer, self.cursor)
+            name = html.escape(layer.name)
             if val is None:
-                parts.append(f"{layer.name}: outside")
+                parts.append(f"{muted}{name}: outside</span>")
                 continue
-            txt = f"{layer.name} [{ijk[0]} {ijk[1]} {ijk[2]}] = {val:.5g}"
+            txt = f"{muted}{name} [{ijk[0]} {ijk[1]} {ijk[2]}]</span>&nbsp; {val:.5g}"
             if layer.cmap == "lut":
-                txt += f" ({layer.lut.label_name(val)}{self.roi_readout(layer, val)})"
+                txt += "&nbsp; " + html.escape(f"{layer.lut.label_name(val)}{self.roi_readout(layer, val)}")
             parts.append(txt)
-        self.status_label.setText("   |   ".join(parts))
+        self.status_label.setText("&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;".join(parts))
         layer = self.active
         if layer is not None and layer.n_frames > 1:
             self._draw_timecourse(layer, slicing.timecourse_at(layer, self.cursor))
@@ -1607,21 +1761,22 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         t = themes.get()
         ax = self.tc_ax
         ax.clear()
-        ax.set_facecolor(t["plot_bg"])
-        for s in ax.spines.values():
-            s.set_color(t["plot_spine"])
-        ax.tick_params(colors=t["plot_fg"], labelsize=8)
+        ax.set_facecolor(t["panel"])
+        for side, s in ax.spines.items():
+            s.set_color(t["line"])
+            s.set_visible(side in ("left", "bottom") and ts is not None)
+        ax.tick_params(colors=t["muted"], labelsize=8, length=3)
         if layer is None or ts is None:
-            ax.text(0.5, 0.5, "Time course: select a 4D layer", color=t["plot_muted"],
+            ax.text(0.5, 0.5, "Time course: select a 4D layer", color=t["muted"],
                     ha="center", va="center", transform=ax.transAxes, fontsize=9)
             ax.set_xticks([])
             ax.set_yticks([])
         else:
-            ax.plot(np.arange(len(ts)), ts, color=t["plot_line"], lw=1.0)
-            ax.axvline(layer.frame, color="#ff5050", lw=1.0)
+            ax.plot(np.arange(len(ts)), ts, color=t["text"], lw=1.0)
+            ax.axvline(layer.frame, color=t["accent"], lw=1.5)
             ax.set_xlim(0, max(len(ts) - 1, 1))
-            ax.set_xlabel("Frame", color=t["plot_fg"], fontsize=8)
-            ax.set_ylabel("Signal", color=t["plot_fg"], fontsize=8)
+            ax.set_xlabel("Frame", color=t["muted"], fontsize=8)
+            ax.set_ylabel("Signal", color=t["muted"], fontsize=8)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)     # hidden dock: no room for the labels
             self.tc_fig.tight_layout(pad=0.6)
@@ -1633,6 +1788,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
     def _add_scene_object(self, name, obj, kind, layer=None):
         item = SceneItem(name, obj, kind, layer=layer)
         self.scene.append(item)
+        self._update_page()
         self.panels["3d"].add_object(obj)
         li = QtWidgets.QListWidgetItem(f"[{kind}] {name}")
         li.setFlags(li.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
@@ -1719,6 +1875,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
         self.panels["3d"].remove_object(item.obj)
         self.scene.pop(row)
         self.scene_list.takeItem(row)
+        self._update_page()
 
     def _clear_scene(self):
         for layer in list(self.layers):
@@ -1729,6 +1886,7 @@ class MainWindow(FeaturesMixin, QtWidgets.QMainWindow):
             self.panels["3d"].remove_object(item.obj)
         self.scene = []
         self.scene_list.clear()
+        self._update_page()
         if self.active is not None:
             self.roi_panel.set_layer(self.active)
 

@@ -24,7 +24,7 @@ FILES = {
     "aparc+aseg.mgz": "data/templates/volume/FSL_MNI152_FS4.5.0/mri/aparc+aseg.mgz",
     "FreeSurferColorLUT.txt": "stable_projects/preprocessing/CBIG2022_DiffProc/MRtrix/labels/FreeSurferColorLUT.txt",
 }
-SIZE = (1200, 720)
+SIZE = (1280, 780)
 WIDTH = 860                 # of the GIF, in pixels
 DEEP = [10, 11, 12, 13, 17, 18, 49, 50, 51, 52, 53, 54]      # thalamus, striatum, hippocampus, amygdala
 
@@ -86,6 +86,17 @@ def capture(w):
     return Image.fromarray(buf[:, : 3 * pix.width()].reshape(pix.height(), pix.width(), 3).copy())
 
 
+def with_interface_colors(im):
+    """256 colours of a GIF frame. The thin lines of the interface would lose theirs to the images."""
+    t = app.themes.THEMES["dark"]
+    lines = [np.array(QtGui.QColor(c).getRgb()[:3]) for c in (*t["planes"], t["accent"])]
+    fixed = [mix for c in lines for mix in (c, c * 0.75, c * 0.5, c * 0.3, c + (255 - c) * 0.35, c + (255 - c) * 0.7)]
+    palette = im.quantize(256 - len(fixed), method=Image.Quantize.MEDIANCUT).getpalette()[: 3 * (256 - len(fixed))]
+    table = Image.new("P", (1, 1))
+    table.putpalette(palette + [int(v) for c in fixed for v in c])
+    return im.quantize(palette=table, dither=Image.Dither.NONE)
+
+
 # %% The recording
 def record():
     qapp = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["neuroviewer"])
@@ -108,6 +119,9 @@ def record():
             w.panels["3d"].render()
             pump(0.01)
             add(1, ms)
+
+    # 0. the empty window
+    add(1, 1500)
 
     # 1. the T1, then the parcellation on top of it, and a walk through the slices
     w.open_path(fetch("brain.mgz"))
@@ -135,7 +149,12 @@ def record():
     w.refresh()
     w.panels["3d"].reset_camera()
     pump(0.1)
-    still = capture(w)
+    stills = {"screenshot": capture(w)}
+    w.set_theme("light")
+    pump(0.2)
+    stills["screenshot_light"] = capture(w)
+    w.set_theme("dark")
+    pump(0.2)
     add(1, 700)
     turn(12, 9)
 
@@ -168,15 +187,16 @@ def record():
     for layer in w.layers:
         layer.modified = False
     w.close()
-    return frames, still
+    return frames, stills
 
 
 # %% Files
 if __name__ == "__main__":
-    frames, still = record()
-    still.save(os.path.join(HERE, "screenshot.png"), optimize=True)
+    frames, stills = record()
+    for name, image in stills.items():
+        image.save(os.path.join(HERE, f"{name}.png"), optimize=True)
     small = [im.resize((WIDTH, round(WIDTH * im.height / im.width)), Image.LANCZOS) for im, _ in frames]
-    small = [im.quantize(200, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for im in small]
+    small = [with_interface_colors(im) for im in small]
     small[0].save(os.path.join(HERE, "demo.gif"), save_all=True, append_images=small[1:], loop=0,
                   duration=[ms for _, ms in frames], optimize=True, disposal=1)
     print(len(small), "frames", os.path.getsize(os.path.join(HERE, "demo.gif")) // 1024, "kB")

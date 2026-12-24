@@ -292,6 +292,53 @@ def test_every_menu_tool_layout_and_theme(gui, monkeypatch):
     gui.idle()
 
 
+def test_welcome_page_until_something_is_open(gui):
+    from PySide6 import QtCore, QtGui
+    w = gui.w
+    assert w.pages.currentWidget() is w.welcome
+    drop = QtCore.QMimeData()
+    drop.setUrls([QtCore.QUrl.fromLocalFile(gui.files["T1"])])
+    w.dropEvent(QtGui.QDropEvent(QtCore.QPointF(300, 300), gui.qt.DropAction.CopyAction, drop,
+                                 gui.qt.MouseButton.LeftButton, gui.qt.KeyboardModifier.NoModifier))
+    gui.idle()
+    assert [layer.name for layer in w.layers] == ["T1.nii.gz"]
+    assert w.panels["axial"].isVisible() and not w.welcome.isVisible()
+    w._remove_layer()
+    gui.pump(0.1)
+    assert w.pages.currentWidget() is w.welcome
+
+
+def test_a_line_has_the_colour_of_the_plane_it_stands_for(gui):
+    """In the axial view the vertical line is the sagittal plane and the horizontal one the coronal."""
+    from neuroviewer import config, slicing
+    gui.open("T1")
+    gui.w.set_cursor((10.0, -20.0, 4.0))
+    for axis, name in slicing.AXIS_NAMES.items():
+        cross = gui.w.panels[name].crosshair
+        for source, actor in zip(cross.sources, cross.actors):
+            p, q = np.array(source.GetPoint1()), np.array(source.GetPoint2())
+            other = [a for a in range(3) if a != axis and abs(p[a] - q[a]) < 1e-6]
+            assert len(other) == 1
+            assert actor.GetProperty().GetColor() == pytest.approx(config.PLANE_COLORS[other[0]])
+    # and the edges of the slices in 3D sit on the cursor
+    for axis, (_, poly) in gui.w.panels["3d"].plane_edges.items():
+        points = np.array([poly.GetPoint(i) for i in range(4)])
+        assert np.allclose(points[:, axis], gui.w.cursor[axis])
+
+
+def test_only_the_controls_of_the_layer_are_shown(gui):
+    gui.open("T1", "aseg")
+    w = gui.w
+    w.layer_tabs.setCurrentIndex(0)
+    gui.select("aseg.nii.gz")
+    assert w.lut_row.isVisible() and not w.window_row.isVisible() and not w.frame_spin.isVisible()
+    gui.select("T1.nii.gz")
+    assert w.window_row.isVisible() and not w.lut_row.isVisible()
+    w.promote_view("coronal")
+    w.set_layout("2x2")
+    assert w.view_buttons["coronal"].isChecked() and w.layout_buttons["2x2"].isChecked()
+
+
 def test_metrics_table_and_screenshot(gui, tmp_path):
     from PIL import Image
     gui.open("T1", "aseg")
